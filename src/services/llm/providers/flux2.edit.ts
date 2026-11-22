@@ -63,6 +63,32 @@ export async function editFlux2Image(
           "Provider tidak dapat memproses instruksi atau gambar referensi ini.",
         );
       }
+      const body: unknown = await response.json().catch(() => null);
+
+      let reason: string | undefined;
+      if (typeof body === "string") {
+        reason = body;
+      } else if (body && typeof body === "object") {
+        for (const field of ["detail", "message", "error"] as const) {
+          const value = (body as Record<string, unknown>)[field];
+          if (typeof value === "string" && value.trim()) {
+            reason = value;
+            break;
+          }
+        }
+      }
+
+      console.warn("[fal] Image edit request failed", {
+        model: "fal-ai/flux-2/klein/4b/edit",
+        upstreamStatus: response.status,
+        requestId: response.headers.get("x-fal-request-id"),
+        reason:
+          reason
+            ?.replace(/https?:\/\/\S+/gi, "[url]")
+            .replace(/[\r\n]+/g, " ")
+            .slice(0, 300) ?? "No text reason returned",
+      });
+
       throw new AppError("PROVIDER_ERROR", 502, "Provider edit gambar gagal.");
     }
 

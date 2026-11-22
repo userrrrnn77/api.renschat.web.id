@@ -5,17 +5,12 @@ import { runImageGeneration } from "@services/generation/image.service.js";
 import { mediaUserMessage } from "@services/generation/mediaErrors.js";
 import { AppError } from "../../middleware/error.js";
 
-const GenerateImageSchema = z.object({
-  prompt: z.string().min(1).max(2000),
-  aspect_ratio: z.enum(["1:1", "16:9", "9:16"]).optional(),
-  use_references: z
-    .boolean()
-    .optional()
-    .describe(
-      "Gunakan gambar yang dilampirkan pada pesan ini untuk editing. " +
-        "Set false bila user secara eksplisit meminta gambar baru yang independen.",
-    ),
-});
+const GenerateImageSchema = z
+  .object({
+    prompt: z.string().min(1).max(2000),
+    aspect_ratio: z.enum(["1:1", "16:9", "9:16"]).optional(),
+  })
+  .strict();
 
 // ─── generate_image (§11.3, kind "media") ────────────────────────────────
 // Argumen dari model HANYA prompt & aspect_ratio (§5.2): model, user, dan
@@ -24,7 +19,8 @@ registerTool({
   name: "generate_image",
   kind: "media",
   description:
-    "Generate satu gambar dari deskripsi teks dan tampilkan sebagai gambar di chat. Gunakan saat user meminta gambar, ilustrasi, foto, poster, atau visual.",
+    "Buat satu gambar baru dari deskripsi teks saat user meminta gambar baru. " +
+    "Fitur ini tidak mendukung edit, variasi, atau transformasi gambar yang sudah ada.",
   schema: GenerateImageSchema,
   async run(args, ctx) {
     // Defense in depth: agentLoop sudah guard allowlist (§8.5), tool
@@ -39,16 +35,6 @@ registerTool({
     const a = GenerateImageSchema.parse(args);
 
     try {
-      if (
-        a.use_references === true &&
-        ctx.generation.referenceImageIds.length === 0
-      ) {
-        return errorResult(
-          "IMAGE_REFERENCE_REQUIRED",
-          "Lampirkan gambar yang ingin diedit pada pesan ini.",
-        );
-      }
-
       const result = await runImageGeneration(
         {
           userId: ctx.userId,
@@ -60,8 +46,6 @@ registerTool({
         {
           prompt: a.prompt,
           aspect: a.aspect_ratio,
-          referenceImageIds:
-            a.use_references === false ? [] : ctx.generation.referenceImageIds,
         },
       );
 

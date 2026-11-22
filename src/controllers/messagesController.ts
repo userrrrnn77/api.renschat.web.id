@@ -27,8 +27,17 @@ import {
   type ResolveResult,
 } from "../services/orchestrator/clarificationStore.js";
 import type { Block } from "@services/blocks/schemas.js";
+import {
+  runKey,
+  executeOwned,
+  requestStop,
+  readRun,
+} from "../services/chat/runLifecycle.js";
+import { admitTurn } from "../services/chat/turnAdmission.js";
 
 const PostMessageBody = z.object({
+  requestId: z.uuid().optional(),
+  detachable: z.boolean().optional(),
   text: z.string().min(1).max(100_000),
   attachmentIds: z.array(z.string()).optional(),
   generation: GenerationInputSchema.optional(),
@@ -49,6 +58,8 @@ const RespondBody = z.object({
 type FinalStatus = "done" | "aborted" | "error";
 
 interface StreamTurnParams {
+  runKey?: string;
+  assistantId?: Types.ObjectId;
   res: Response;
   userId: Types.ObjectId;
   sessionId: Types.ObjectId;
@@ -89,13 +100,16 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     clientDisconnected = true;
     logger.info(
       { sessionId: sessionId.toString() },
-      "client disconnected; aborting stream",
+      params.runKey
+        ? "subscriber disconnected"
+        : "client disconnected; aborting stream",
     );
-    ac.abort();
+    clearInterval(ping);
+    if (!params.runKey) ac.abort();
   };
   res.on("close", onClose);
 
-  const assistantId = new Types.ObjectId();
+  const assistantId = params.assistantId ?? new Types.ObjectId();
   let terminalEventSent = false;
   const sendEnd = (
     status: FinalStatus,
@@ -121,23 +135,32 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
 
     let result: RunTurnResult;
     try {
-      result = await runTurn({
-        userId,
-        sessionId,
-        messageId: assistantId,
-        userMessageId,
-        text,
-        attachmentIds,
-        ...(generation !== undefined ? { generation } : {}),
-        sseSend: sse.send,
-        signal: ac.signal,
-      });
+      const execute = () =>
+        runTurn({
+          userId,
+          sessionId,
+          messageId: assistantId,
+          userMessageId,
+          text,
+          attachmentIds,
+          ...(generation !== undefined ? { generation } : {}),
+          sseSend: sse.send,
+          signal: ac.signal,
+        });
+      const owned = params.runKey
+        ? await executeOwned(params.runKey, ac, execute)
+        : await execute();
+      if (!owned) {
+        sendEnd("aborted", null);
+        return;
+      }
+      result = owned;
     } catch (err) {
       logger.error({ err }, "runTurn threw unexpectedly");
       if (!clientDisconnected && !ac.signal.aborted) {
         sse.send("error", {
           code: err instanceof AppError ? err.code : "INTERNAL",
-          message: err instanceof Error ? err.message : String(err),
+          message: "Jawaban gagal diproses.",
         });
       }
       sendEnd(ac.signal.aborted ? "aborted" : "error", null);
@@ -147,7 +170,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     if (result.error && !clientDisconnected && !ac.signal.aborted) {
       sse.send("error", {
         code: result.errorCode ?? "STREAM_ERROR",
-        message: result.error,
+        message: "Jawaban gagal diproses.",
       });
     }
 
@@ -157,7 +180,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     if (!clientDisconnected && !ac.signal.aborted) {
       sse.send("error", {
         code: err instanceof AppError ? err.code : "INTERNAL",
-        message: err instanceof Error ? err.message : String(err),
+        message: "Jawaban gagal diproses.",
       });
     }
     sendEnd(ac.signal.aborted ? "aborted" : "error", null);
@@ -227,11 +250,41 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
   const session = await SessionModel.findOne({ _id: sessionId, userId }).lean();
   if (!session) throw AppError.notFound();
 
-  const attachmentIds = await validateAttachments(
-    body.attachmentIds ?? [],
-    session._id,
-    userId,
-  );
+  if (body.requestId && body.editOfMessageId) {
+    throw AppError.badRequest("requestId is only supported for new messages");
+  }
+
+  const attachmentIds = body.attachmentIds ?? [];
+  const validate = async (): Promise<void> => {
+    await validateAttachments(attachmentIds, session._id, userId);
+  };
+  const admission = body.requestId
+    ? await admitTurn(
+        userId,
+        session._id,
+        body.requestId,
+        {
+          text: body.text,
+          attachmentIds,
+          ...(body.generation !== undefined
+            ? { generation: body.generation }
+            : {}),
+        },
+        validate,
+        body.detachable === true,
+      )
+    : undefined;
+
+  if (admission && !admission.fresh) {
+    res.status(202).json({
+      requestId: body.requestId,
+      sessionId: String(session._id),
+      userMessageId: String(admission.userMessageId),
+      messageId: String(admission.assistantId),
+    });
+    return;
+  }
+  if (!admission) await validate();
 
   let userMsgId: Types.ObjectId;
 
@@ -270,6 +323,7 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
   } else {
     // ── NEW MESSAGE FLOW ─────────────────────────────────────────
     const userMsg = await MessageModel.create({
+      ...(admission ? { _id: admission.userMessageId } : {}),
       sessionId: session._id,
       userId,
       role: "user",
@@ -291,10 +345,53 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
     userId,
     sessionId: session._id,
     userMessageId: userMsgId,
+    ...(admission ? { assistantId: admission.assistantId } : {}),
+    ...(body.detachable && body.requestId
+      ? { runKey: runKey(userId, session._id, body.requestId) }
+      : {}),
     text: body.text,
     attachmentIds,
     ...(body.generation !== undefined ? { generation: body.generation } : {}),
   });
+}
+
+function ownedRunKey(req: Request, res: Response) {
+  const sessionId = parseSessionId(req.params.id);
+  const requestId = z.uuid().parse(req.params.requestId);
+  return runKey(getUserId(res), sessionId, requestId);
+}
+export async function stopTurn(req: Request, res: Response) {
+  await requestStop(ownedRunKey(req, res));
+  res.status(204).end();
+}
+export async function replayTurn(req: Request, res: Response) {
+  const after = z.coerce
+    .number()
+    .int()
+    .nonnegative()
+    .safe()
+    .parse(req.get("Last-Event-ID") ?? req.query.after ?? 0);
+  const run = await readRun(ownedRunKey(req, res));
+  const events = run.events
+    .filter((event) => event.seq > after)
+    .map((event) => {
+      const envelope = {
+        runId: run.messageId,
+        sessionId: String(req.params.id),
+        sequence: event.seq,
+        timestamp: event.at,
+        type: "run.status",
+        payload: { state: event.state },
+      };
+      return `id: ${event.seq}\nevent: run.status\ndata: ${JSON.stringify(envelope)}\n\n`;
+    });
+  // Bounded snapshot. The next request supplies Last-Event-ID or ?after=.
+  res.setHeader("Cache-Control", "no-store");
+  res.type("text/event-stream").end(events.join(""));
+}
+export async function getTurn(req: Request, res: Response) {
+  res.setHeader("Cache-Control", "no-store");
+  res.json(await readRun(ownedRunKey(req, res)));
 }
 
 export async function regenerateMessage(
@@ -385,7 +482,7 @@ export async function respondClarification(
   const session = await SessionModel.findOne({ _id: sessionId, userId }).lean();
   if (!session) throw AppError.notFound();
 
-  const result: ResolveResult = resolvePending({
+  const result: ResolveResult = await resolvePending({
     questionId: body.questionId,
     sessionId: sessionId.toString(),
     userId: userId.toString(),
@@ -400,6 +497,8 @@ export async function respondClarification(
       throw AppError.notFound("Question not found or expired");
     case "forbidden":
       throw AppError.forbidden("Not your question");
+    case "invalid_answer":
+      throw AppError.badRequest("Jawaban tidak sesuai dengan pertanyaan.");
     case "already_answered":
       throw AppError.conflict("Question already answered");
   }

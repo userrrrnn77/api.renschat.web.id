@@ -7,6 +7,8 @@ import { MessageModel } from "../models/Message.js";
 import { FileDocModel } from "../models/FileDoc.js";
 import { ChunkModel } from "../models/Chunk.js";
 import { ToolRunModel } from "../models/ToolRun.js";
+import { TurnQuestionModel } from "../models/TurnQuestion.js";
+import { TurnReceiptModel } from "../models/TurnReceipt.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam as parseSessionId } from "../utils/params.js";
@@ -33,6 +35,10 @@ const ListQuery = z.object({
 });
 
 const GetQuery = z.object({
+  pair: z
+    .string()
+    .regex(/^[a-f0-9]{24},[a-f0-9]{24}$/i)
+    .optional(),
   cursor: z.string().datetime().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
@@ -114,6 +120,7 @@ export async function getSession(req: Request, res: Response): Promise<void> {
   if (!session) throw AppError.notFound();
 
   const msgFilter: Record<string, unknown> = { sessionId: session._id };
+  if (q.pair) msgFilter._id = { $in: q.pair.split(",") };
   if (q.cursor) msgFilter.createdAt = { $lt: new Date(q.cursor) };
 
   const msgs = await MessageModel.find(msgFilter)
@@ -220,6 +227,8 @@ export async function deleteSession(
     FileDocModel.deleteMany({ sessionId: session._id }),
     ChunkModel.deleteMany({ sessionId: session._id }),
     ToolRunModel.deleteMany({ sessionId: session._id }),
+    TurnQuestionModel.deleteMany({ sessionId: session._id.toString() }),
+    TurnReceiptModel.deleteMany({ sessionId: session._id }),
     SessionModel.deleteOne({ _id: session._id }),
   ]);
 

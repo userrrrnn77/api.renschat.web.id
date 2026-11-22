@@ -21,6 +21,10 @@ export function createSseSender(res: Response): SseSender {
   return {
     send: (event, data) => {
       if (!writable()) return;
+      if (res.writableLength > 256 * 1024) {
+        res.destroy();
+        return;
+      }
       try {
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       } catch {

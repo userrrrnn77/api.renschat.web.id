@@ -31,6 +31,10 @@ import type { ClarificationQuestion } from "./clarification.js";
 import type { Phase, RunTurnInput, RunTurnResult } from "./types.js";
 import type { Block } from "../blocks/schemas.js";
 import type { Usage, ChatMessage } from "../llm/nvidiaClient.js";
+import { ledger, recordTurn, usageSummary } from "../llm/turnUsage.js";
+import { selectNotes } from "../chat/userMemory.js";
+import { reviewDocuments } from "./documentReview.js";
+import { comparisonPlan, compactEvidence } from "./comparison.js";
 import { retrieveRelevantChunks, shouldRetrieve } from "../rag/retriever.js";
 import { buildGroundedMessage, toSourcesPayload } from "../rag/generator.js";
 import type { RetrievedChunk, SourcePayload } from "../rag/types.js";
@@ -51,6 +55,7 @@ import {
   classifyPromptComplexity,
   decideRetrieval,
 } from "../rag/promptComplexity.js";
+import { requestedFiles } from "../chat/filePlan.js";
 import { detectFileAction, detectTerminalIntent } from "../chat/fileIntent.js";
 import { listCommandNames } from "../tools/terminal/registry.js";
 
@@ -125,6 +130,54 @@ async function saveAssistantMessage(
 }
 
 export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
+  const startedAt = performance.now();
+  let status: RunTurnResult["status"] = "error";
+  let errorCode: string | undefined;
+  let cached = false;
+  let partial = false;
+  let model: string | undefined;
+  let usage: Usage | undefined;
+  const calls = ledger();
+  try {
+    const result = await recordTurn(calls, () =>
+      executeTurn(input, (selected, cacheHit) => {
+        model = cacheHit ? undefined : selected;
+        cached = cacheHit;
+      }),
+    );
+    status = result.status;
+    partial = result.truncated === true;
+    errorCode = result.errorCode;
+    usage = result.usage;
+    return result;
+  } catch (error) {
+    status = input.signal.aborted ? "aborted" : "error";
+    errorCode = error instanceof AppError ? error.code : "INTERNAL";
+    throw error;
+  } finally {
+    logger.info(
+      {
+        metric: "turn.outcome.v1",
+        runId: String(input.messageId),
+        status,
+        durationMs: Math.round(performance.now() - startedAt),
+        model,
+        cached,
+        partial,
+        errorCode,
+        sessionId: String(input.sessionId),
+        ...usageSummary(calls),
+        lastReportedTokens: cached ? undefined : usage?.total_tokens,
+      },
+      "turn outcome",
+    );
+  }
+}
+
+async function executeTurn(
+  input: RunTurnInput,
+  selectedModel: (model: string, cached: boolean) => void,
+): Promise<RunTurnResult> {
   const {
     userId,
     sessionId,
@@ -165,7 +218,7 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
   const [session, user, history, files, attachmentDigests, preEmbedVec] =
     await Promise.all([
       SessionModel.findOne({ _id: sessionId, userId }).lean(),
-      UserModel.findById(userId).lean(),
+      UserModel.findById(userId).select("+savedNotes").lean(),
       MessageModel.find({
         sessionId,
         _id: { $ne: userMessageId },
@@ -220,44 +273,52 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
 
   try {
     // ── Generation plan (§8): dihitung di server, bukan oleh model.
-    const attachedIds = attachmentIds.map(String);
-    const imageIdsInSession = new Set(
-      files
-        .filter(
-          (file) =>
-            String(file.userId) === String(userId) &&
-            file.mime.startsWith("image/"),
-        )
-        .map((file) => String(file._id)),
-    );
+    const attachedIds = [...new Set(attachmentIds.map(String))];
+    let referenceImageIds: string[] = [];
 
-    const plan = resolveGenerationPlan(
-      generation,
-      attachedIds.filter((id) => imageIdsInSession.has(id)),
-    );
-    const allowedToolNames = listTools()
-      .filter((t) => t.kind !== "media" || plan.allowedMediaTools.has(t.name))
-      .map((t) => t.name);
+    if (attachedIds.length > 0) {
+      await waitForReady(attachedIds, ATTACHMENT_WAIT_MS, signal);
 
-    // ── Wait attachments (jika ada) ─────────────────────────────────
-    if (attachmentIds.length > 0) {
-      await waitForReady(attachmentIds, ATTACHMENT_WAIT_MS, signal);
-      const final = await FileDocModel.find({ _id: { $in: attachmentIds } })
-        .select({ status: 1, error: 1, name: 1 })
+      const attachments = await FileDocModel.find({
+        _id: { $in: attachedIds },
+        sessionId,
+        userId,
+        expired: { $ne: true },
+      })
+        .select({ mime: 1, status: 1, error: 1, name: 1 })
         .lean();
-      if (final.length !== attachmentIds.length) {
+
+      if (attachments.length !== attachedIds.length) {
         throw AppError.badRequest("Some attachments no longer exist");
       }
-      const failed = final.filter((f) => f.status !== "ready");
+
+      const failed = attachments.filter((file) => file.status !== "ready");
+
       if (failed.length > 0) {
         throw AppError.badRequest("Attachments not ready", {
-          files: failed.map((f) => ({
-            name: f.name,
-            error: f.error ?? null,
+          files: failed.map((file) => ({
+            name: file.name,
+            error: file.error ?? null,
           })),
         });
       }
+
+      const imageIds = new Set(
+        attachments
+          .filter((file) => file.mime.startsWith("image/"))
+          .map((file) => String(file._id)),
+      );
+
+      referenceImageIds = attachedIds.filter((id) => imageIds.has(id));
     }
+
+    const plan = resolveGenerationPlan(generation, referenceImageIds);
+    const allowedToolNames = listTools()
+      .filter(
+        (tool) =>
+          tool.kind !== "media" || plan.allowedMediaTools.has(tool.name),
+      )
+      .map((tool) => tool.name);
 
     // ── Safety gate ─────────────────────────────────────────────────
     const safetyResult = await checkSafety({ text, attachmentDigests });
@@ -280,17 +341,101 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
       return { status: "done", blocks: [refusal] };
     }
 
+    // Saat user memakai Reply atau menempel teks, composer membungkus
+    // konteks tersebut. Hanya instruksi user yang boleh memicu edit.
+    const userMessageMarker = "\nPesan pengguna:\n";
+    const markerIndex = text.indexOf(userMessageMarker);
+
+    const instruction = (
+      text.startsWith("Konteks pesan RensChat:\n") && markerIndex >= 0
+        ? text.slice(markerIndex + userMessageMarker.length)
+        : text
+    ).trim();
+
+    const normalized = instruction
+      .toLowerCase()
+      .replace(/[?!.]+$/, "")
+      .trim();
+
+    const asksCapability =
+      /^(?:(?:apa(?:kah)? |emang )?(?:(?:lu|lo|kamu|renschat) )?bisa (?:ngedit|edit|mengedit) (?:gambar|foto)(?: (?:ga[kh]?|nggak|enggak|langsung))?(?:[, ]+(?:bre|bro))?|can you edit (?:an? |my )?(?:images?|photos?|pictures?))$/u.test(
+        normalized,
+      );
+
+    const command = normalized.replace(
+      /^(?:(?:tolong|coba|bantu|please)\s+)+/u,
+      "",
+    );
+
+    const startsWithEditAction =
+      /^(?:edit|ubah|ganti|hapus|hilangkan|crop|potong|change|remove|replace|recolor)\b/u.test(
+        command,
+      );
+
+    const mentionsVisualTarget =
+      /\b(?:gambar|foto|logo|background|latar|image|photo|picture)(?:-?nya)?\b/u.test(
+        command,
+      );
+
+    const asksForCodeOrInstructions =
+      /\b(?:kode|code|css|svg|html|script|fungsi|function|prompt|tutorial)\b/u.test(
+        command,
+      );
+
+    const requestsImageEdit =
+      startsWithEditAction &&
+      (mentionsVisualTarget || plan.referenceImageIds.length > 0) &&
+      !asksForCodeOrInstructions;
+
+    if (asksCapability || requestsImageEdit) {
+      signal.throwIfAborted();
+
+      const english =
+        /^(?:can you|please|change|remove|replace|recolor)\b/u.test(normalized);
+
+      const canGenerate = plan.allowedMediaTools.has("generate_image");
+
+      let markdown = english
+        ? "I can't edit existing images."
+        : "Aku belum bisa mengedit gambar.";
+
+      if (canGenerate) {
+        markdown += english
+          ? " I can create a new image from a text description."
+          : " Aku bisa bikin gambar baru dari deskripsi teks.";
+      }
+
+      const answer: Block = { type: "text", markdown };
+      emitter.emitAtomic(answer);
+
+      await saveAssistantMessage(
+        messageId,
+        sessionId,
+        userId,
+        emitter.blocks,
+        "done",
+      );
+
+      finalStatus = "done";
+      transition("DONE");
+
+      return { status: "done", blocks: emitter.blocks };
+    }
+
     // ── askClarification ────────────────────────────────────────────
     const askClarification = async (
       q: ClarificationQuestion,
       resumePhase: Phase = "GENERATING",
     ): Promise<string[]> => {
-      const pending = createPending({
-        sessionId: sessionId.toString(),
-        userId: userId.toString(),
-        messageId: messageId.toString(),
-        question: q,
-      });
+      const pending = await createPending(
+        {
+          sessionId: sessionId.toString(),
+          userId: userId.toString(),
+          messageId: messageId.toString(),
+          question: q,
+        },
+        env.CLARIFICATION_TIMEOUT_MS,
+      );
 
       transition("CLARIFYING");
       sseSend("clarification.needed", {
@@ -301,7 +446,7 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
         timeoutMs: env.CLARIFICATION_TIMEOUT_MS,
       });
 
-      const answer = await pending.wait(signal, env.CLARIFICATION_TIMEOUT_MS);
+      const answer = await pending.wait(signal);
 
       sseSend("clarification.resolved", {
         questionId: pending.questionId,
@@ -356,23 +501,9 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
         });
 
     if (question) {
-      // Prediksi apakah setelah klarifikasi akan ada retrieval.
-      const predictedComplexity = classifyPromptComplexity({
-        text: augmentedText,
-        attachmentIds,
-      });
-      const predictedRetrieval = decideRetrieval({
-        complexity: predictedComplexity.category,
-        files: files.map((f) => ({ _id: f._id, status: f.status })),
-        attachmentIds,
-        enabled: env.RAG_ENABLED,
-      });
-      const resumePhase: Phase = predictedRetrieval.needsRetrieval
-        ? "RETRIEVING"
-        : "GENERATING";
-
       try {
-        const answer = await askClarification(question, resumePhase);
+        // Keputusan retrieval dibuat setelah instruksi user dilengkapi.
+        const answer = await askClarification(question, "CLARIFYING");
         augmentedText = `${text}\n\n[Klarifikasi user — "${question.question}": ${answer.join(", ")}]`;
       } catch (err) {
         if (err instanceof ClarificationTimeoutError) {
@@ -437,6 +568,7 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
     const effectiveNeedsEmbedding =
       retrievalDecision.needsEmbedding && env.EMBEDDING_ENABLED;
 
+    let comparisonInstruction: string | undefined;
     if (doRetrieve) {
       transition("RETRIEVING");
 
@@ -486,9 +618,25 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
         retrieved = [];
       }
 
+      const comparison = comparisonPlan(augmentedText, retrieved);
+      if (comparison) {
+        const ranked = env.DOCUMENT_REVIEW_ENABLED
+          ? await reviewDocuments(
+              comparison.sources,
+              augmentedText,
+              env.MODEL_FAST,
+              signal,
+              undefined,
+              String(userId),
+            )
+          : comparison.sources;
+        retrieved = compactEvidence(ranked);
+        comparisonInstruction = comparison.instruction;
+      }
+
       if (retrieved.length > 0) {
-        sseSend("sources", { sources: toSourcesPayload(retrieved) });
         savedSources = toSourcesPayload(retrieved);
+        sseSend("sources", { sources: savedSources });
       }
     }
 
@@ -496,10 +644,19 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
     const extraSystemMessages: ChatMessage[] =
       retrieved.length > 0 ? [buildGroundedMessage(retrieved)] : [];
 
+    if (comparisonInstruction) {
+      extraSystemMessages.push({
+        role: "system",
+        content: comparisonInstruction,
+      });
+    }
+
+    const selectedNotes = selectNotes(user.savedNotes ?? [], augmentedText);
     const { messages } = await buildContext({
       session: { summary: session.summary ?? "" },
       user: {
         timezone: user.timezone,
+        savedNotes: selectedNotes,
         personality: user.personality ?? undefined,
         styleProfile:
           (user.styleProfile as PersistedStyleProfile | undefined) ?? undefined,
@@ -574,7 +731,12 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
       );
       const ragFingerprint =
         savedSources && savedSources.length > 0
-          ? fingerprintString(JSON.stringify(savedSources))
+          ? fingerprintString(
+              JSON.stringify([
+                comparisonInstruction,
+                retrieved.map((c) => [c.chunkId, c.text]),
+              ]),
+            )
           : "none";
       const toolsFingerprint = fingerprintString(
         [...allowedToolNames].sort().join(","),
@@ -592,7 +754,10 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
         reasoning: harness.reasoning,
         maxTokens: harness.maxTokens,
         personalityMode: user.personality?.mode ?? "auto",
-        personalityNote: user.personality?.note ?? "",
+        personalityNote: JSON.stringify([
+          user.personality?.note ?? "",
+          selectedNotes,
+        ]),
         attachmentFingerprint,
         historyFingerprint,
         filesFingerprint,
@@ -617,6 +782,7 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
         if (cached.sources && cached.sources.length > 0) {
           sseSend("sources", { sources: cached.sources });
         }
+        selectedModel(harness.model, true);
         for (const block of cached.blocks) {
           emitter.emitAtomic(block);
         }
@@ -661,23 +827,49 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
     transition("GENERATING");
 
     // ── Agent loop ──────────────────────────────────────────────────
+    const selected =
+      fileAction || explicitMediaMode ? env.MODEL_MAIN : harness.model;
+    selectedModel(selected, false);
+
+    const toolStarts = new Map<string, number>();
     const result = await runAgent({
       messages,
       ...(fileAction ? { fileAction } : {}),
+      ...(fileAction === "create_file"
+        ? { requestedFileNames: requestedFiles(text) }
+        : {}),
       ...(terminalIntent ? { terminalIntent } : {}),
       tools: buildToolDefinitions(plan.allowedMediaTools),
       userId,
       sessionId,
       messageId,
-      model: fileAction || explicitMediaMode ? env.MODEL_MAIN : harness.model,
+      model: selected,
       reasoning: harness.reasoning,
       maxTokens: harness.maxTokens,
       emitter,
       sseSend,
       callbacks: {
-        onToolStart: (callId, name) => sseSend("tool.start", { callId, name }),
-        onToolEnd: (callId, ok, summary) =>
-          sseSend("tool.end", { callId, ok, summary }),
+        onToolStart: (callId, name) => {
+          toolStarts.set(callId, performance.now());
+          sseSend("tool.start", { callId, name });
+        },
+        onToolEnd: (callId, ok, summary) => {
+          const start = toolStarts.get(callId);
+          toolStarts.delete(callId);
+          logger.info(
+            {
+              metric: "turn.tool.v1",
+              runId: String(messageId),
+              ok,
+              elapsedMs:
+                start === undefined
+                  ? undefined
+                  : Math.round(performance.now() - start),
+            },
+            "tool outcome",
+          );
+          sseSend("tool.end", { callId, ok, summary });
+        },
       },
       signal,
       allowedTools: plan.allowedMediaTools,

@@ -5,9 +5,6 @@ import { UserModel } from "../../models/User.js";
 import { AppError } from "../../middleware/error.js";
 import { logger } from "../../config/logger.js";
 import { generateImageFlux2 } from "@services/llm/providers/flux2.client.js";
-import { FileDocModel } from "../../models/FileDoc.js";
-import { getStorage } from "../../storage/index.js";
-import { editFlux2Image } from "../llm/providers/flux2.edit.js";
 import { saveGeneratedMedia, detectImageMime } from "../tools/saveGenerated.js";
 import { consumeCredit, refundJobCredits } from "../credits.service.js";
 import {
@@ -105,8 +102,6 @@ export interface RunImageGenerationContext {
 
 export interface RunImageGenerationArgs {
   prompt: string;
-  referenceImageIds?: readonly string[];
-  /** Default "1:1" bila tool tidak mengirim (keputusan §21-style). */
   aspect?: ImageAspect;
 }
 
@@ -146,15 +141,6 @@ export async function runImageGeneration(
 
   const model = "flux2-klein" as const;
   const engine = "flux2" as const;
-  const refIds = [...(args.referenceImageIds ?? [])];
-
-  if (refIds.length > 4) {
-    throw new AppError(
-      "IMAGE_REFERENCE_LIMIT",
-      400,
-      "Maksimal 4 gambar referensi untuk satu permintaan edit.",
-    );
-  }
 
   const user = await UserModel.findById(ctx.userId)
     .select({ createdAt: 1 })
@@ -165,51 +151,6 @@ export async function runImageGeneration(
   await assertGlobalDailyCap(engine);
   await assertUserDailyLimit(ctx.userId, "image_flux2", user.createdAt);
   await assertNoActiveJob(ctx.userId);
-
-  const imageUrls: string[] = [];
-
-  if (refIds.length > 0) {
-    if (!process.env.FAL_KEY?.trim()) {
-      throw new AppError(
-        "IMAGE_EDIT_UNAVAILABLE",
-        503,
-        "Edit gambar upload belum aktif di server ini.",
-      );
-    }
-
-    const docs = await FileDocModel.find({
-      _id: { $in: refIds },
-      userId: ctx.userId,
-      sessionId: ctx.sessionId,
-      status: "ready",
-      expired: { $ne: true },
-      $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
-    })
-      .select({ mime: 1, storage: 1 })
-      .lean();
-
-    const byId = new Map(docs.map((doc) => [String(doc._id), doc]));
-    const storage = getStorage();
-
-    for (const id of refIds) {
-      const doc = byId.get(id);
-      if (
-        !doc ||
-        doc.storage.driver !== "r2" ||
-        !["image/png", "image/jpeg", "image/webp"].includes(doc.mime)
-      ) {
-        throw new AppError(
-          "IMAGE_REFERENCE_INVALID",
-          400,
-          "Referensi harus berupa PNG, JPEG, atau WebP yang tersedia di chat ini.",
-        );
-      }
-
-      imageUrls.push(
-        await storage.presignGet(doc.storage.key, { expiresInSec: 600 }),
-      );
-    }
-  }
 
   // ── 4. Job + konsumsi kredit atomik (§11.2 langkah 5) ──
   const startMs = Date.now();
@@ -246,12 +187,14 @@ export async function runImageGeneration(
     const size = resolveImageSize(aspect, model);
     const json = await withImageSlot(
       () =>
-        imageUrls.length > 0
-          ? editFlux2Image(prompt, imageUrls, size, ctx.signal)
-          : generateImageFlux2(
-              { prompt, width: size.width, height: size.height },
-              ctx.signal,
-            ),
+        generateImageFlux2(
+          {
+            prompt,
+            width: size.width,
+            height: size.height,
+          },
+          ctx.signal,
+        ),
       ctx.signal,
     );
 

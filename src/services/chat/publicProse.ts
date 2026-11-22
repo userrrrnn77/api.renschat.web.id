@@ -20,10 +20,22 @@ export function makePublicLineFilter(toolNames: readonly string[]) {
     /\b(?:id|fileid)\s+(?:akan|bakal)\s+(?:muncul|tersedia|diberikan)\b/i;
 
   return function publicLine(line: string): string {
-    const cleaned = line.replace(fileMarker, "");
+    const cleaned = line
+      .replace(fileMarker, "")
+      .replace(
+        /[`"']?\buse_references\b[`"']?\s*[:=]\s*(true|false)\b`?/gi,
+        (_, value: string) =>
+          value.toLowerCase() === "true"
+            ? "gambar referensi"
+            : "tanpa gambar referensi",
+      );
 
     if (
       toolPattern?.test(cleaned) ||
+      /\buse_references\b/i.test(cleaned) ||
+      /\b(?:use_references|referenceImageIds|allowedMediaTools|personalityBlock)\b/i.test(
+        cleaned,
+      ) ||
       internalId.test(cleaned) ||
       pendingId.test(cleaned)
     ) {

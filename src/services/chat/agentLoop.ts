@@ -35,6 +35,8 @@ import { classifyProviderError } from "../llm/errorClassify.js";
 import { createThinkingForwarder } from "./thinkingStream.js";
 import { makePublicLineFilter } from "./publicProse.js";
 import type { FileAction } from "./fileIntent.js";
+import { ZodError } from "zod";
+import { plannedName } from "./filePlan.js";
 
 export interface AgentCallbacks {
   onToolStart: (callId: string, name: string) => void;
@@ -63,6 +65,7 @@ export interface AgentInput {
   ) => Promise<"1:1" | "16:9" | "9:16">;
   askClarification?: (q: ClarificationQuestion) => Promise<string[]>;
   fileAction?: FileAction;
+  requestedFileNames?: string[];
   terminalIntent?: string;
 }
 
@@ -136,8 +139,8 @@ async function executeWithRepair(
   }
   try {
     if (
-      fileAction === "create_file" &&
-      tool.name === "create_file" &&
+      (fileAction === "create_file" || fileAction === "generate_pdf") &&
+      tool.name === fileAction &&
       parsed !== null &&
       typeof parsed === "object" &&
       !Array.isArray(parsed)
@@ -178,10 +181,22 @@ async function executeWithRepair(
     ) {
       throw err;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    return errorResult("INVALID_ARGS", `Args tidak sesuai schema: ${msg}`, {
-      tool: tool.name,
-    });
+    if (ctx.abortSignal.aborted) throw new ClarificationAbortedError();
+    if (err instanceof ZodError) {
+      return errorResult(
+        "INVALID_ARGS",
+        "Parameter tidak sesuai dengan format tindakan.",
+      );
+    }
+    // Errors after dispatch may follow a successful external side effect.
+    // End the turn instead of asking the model to repeat the write.
+    if (
+      tool.kind === "media" ||
+      tool.kind === "file" ||
+      tool.kind === "command"
+    )
+      throw err;
+    return errorResult("TOOL_EXECUTION_FAILED", "Tindakan belum berhasil.");
   }
 }
 
@@ -203,6 +218,40 @@ function commandFailureCode(code: string | undefined): string {
 }
 
 export async function runAgent(input: AgentInput): Promise<AgentResult> {
+  const deadline = AbortSignal.timeout(env.TURN_AGENT_TIMEOUT_MS);
+  const signal = AbortSignal.any([input.signal, deadline]);
+  const result = await executeAgentLoop({ ...input, signal }).catch(
+    (err: unknown) => {
+      if (!deadline.aborted || input.signal.aborted) throw err;
+      return {
+        blocks: input.emitter.blocks,
+        toolCalls: [],
+        aborted: false,
+        truncated: true,
+        endTurnByChoices: false,
+        errorCode: "JOB_TIMEOUT",
+        error:
+          "Waktu pemrosesan habis. Hasil yang sudah tersedia tetap ditampilkan.",
+      } satisfies AgentResult;
+    },
+  );
+  if (deadline.aborted && !input.signal.aborted) {
+    return {
+      ...result,
+      aborted: false,
+      truncated: true,
+      errorCode: "JOB_TIMEOUT",
+      error:
+        "Waktu pemrosesan habis. Hasil yang sudah tersedia tetap ditampilkan.",
+    };
+  }
+  return result;
+}
+
+async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
+  let remainingOutput = env.TURN_OUTPUT_TOKEN_BUDGET;
+  const pendingFiles = new Set(input.requestedFileNames ?? []);
+  const hasFilePlan = pendingFiles.size > 0;
   const emitter = input.emitter;
   const accumulatedToolCalls: Array<{
     id: string;
@@ -229,6 +278,28 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
   const provider = getProvider();
 
   agentIterations: for (let iter = 0; iter < MAX_ITER; iter++) {
+    if (remainingOutput <= 0) {
+      truncated = true;
+      emitter.emitAtomic({
+        type: "text",
+        markdown:
+          "Batas token giliran ini tercapai. Hasil yang sudah tersedia ditampilkan.",
+      });
+      break;
+    }
+
+    if (hasFilePlan) {
+      workingMessages.push({
+        role: "system",
+        content:
+          "Create the remaining requested files. Each name may be written once: " +
+          JSON.stringify([...pendingFiles]),
+      });
+    }
+
+    const iterationLimit = Math.min(input.maxTokens, remainingOutput);
+    let reportedCompletion: number | undefined;
+
     const terminalFirstStep = iter === 0 && Boolean(input.terminalIntent);
     const requiredTool =
       input.fileAction ?? (terminalFirstStep ? "run_command" : undefined);
@@ -337,7 +408,7 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
                 : ("auto" as const),
             }
           : {}),
-        maxTokens: input.maxTokens,
+        maxTokens: iterationLimit,
         reasoning: input.reasoning,
         signal: input.signal,
       });
@@ -372,7 +443,12 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
           accumulate(toolCallAcc, chunk.toolCalls);
         }
 
-        if (chunk.usage) usage = chunk.usage;
+        if (chunk.usage) {
+          usage = chunk.usage;
+          if (chunk.usage.completion_tokens !== undefined)
+            reportedCompletion = chunk.usage.completion_tokens;
+        }
+
         if (chunk.finishReason) iterFinishReason = chunk.finishReason;
       }
     } catch (err) {
@@ -419,7 +495,24 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
       break;
     }
 
+    remainingOutput -=
+      reportedCompletion !== undefined &&
+      Number.isFinite(reportedCompletion) &&
+      reportedCompletion >= 0
+        ? Math.ceil(reportedCompletion)
+        : iterationLimit;
+
     const calls = finalize(toolCallAcc);
+
+    if (accumulatedToolCalls.length + calls.length > env.TURN_MAX_TOOL_CALLS) {
+      truncated = true;
+      emitter.emitAtomic({
+        type: "text",
+        markdown:
+          "Batas tindakan giliran ini tercapai. Langkah terakhir belum dijalankan.",
+      });
+      break;
+    }
 
     if (iterFinishReason === "length") {
       const invalidArgsCount = calls.reduce((n, c) => {
@@ -553,11 +646,21 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
 
       input.callbacks.onToolStart(call.id, call.name);
 
+      const name = hasFilePlan ? plannedName(call.args) : undefined;
+      const beforeBlocks = emitter.blocks.length;
       const tool = getTool(call.name);
       let toolResult: ToolResult;
 
       try {
         if (
+          hasFilePlan &&
+          (call.name !== "create_file" || !name || !pendingFiles.has(name))
+        ) {
+          toolResult = errorResult(
+            "UNEXPECTED_FILE",
+            "Nama file tidak termasuk langkah yang belum selesai.",
+          );
+        } else if (
           tool &&
           tool.kind === "media" &&
           !input.allowedTools.has(tool.name)
@@ -566,6 +669,13 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
           toolResult = errorResult(
             "TOOL_NOT_ALLOWED",
             `Tool ${tool.name} is not allowed for this request`,
+          );
+        } else if (
+          !currentTools.some((def) => def.function.name === call.name)
+        ) {
+          toolResult = errorResult(
+            "TOOL_NOT_ALLOWED",
+            "Tindakan ini tidak tersedia pada langkah ini.",
           );
         } else if (!tool) {
           toolResult = errorResult(
@@ -627,16 +737,34 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
         break agentIterations;
       }
 
+      if (
+        hasFilePlan &&
+        name &&
+        toolResult.ok &&
+        emitter.blocks
+          .slice(beforeBlocks)
+          .some((b) => b.type === "file" && b.name === name)
+      ) {
+        pendingFiles.delete(name);
+      }
       if (input.fileAction && !toolResult.ok) {
         fileActionFailed = true;
+
+        logger.warn(
+          {
+            runId: String(input.messageId),
+            action: input.fileAction,
+            tool: call.name,
+            errorCode: toolResult.errorCode ?? "UNKNOWN_TOOL_ERROR",
+          },
+          "file action failed",
+        );
       }
 
       input.callbacks.onToolEnd(
         call.id,
         toolResult.ok,
-        toolResult.ok
-          ? `${call.name} ok`
-          : `error: ${toolResult.content.slice(0, 120)}`,
+        toolResult.ok ? `${call.name} ok` : "Operasi belum berhasil.",
       );
 
       workingMessages.push({
@@ -653,9 +781,8 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
         // Inject system message tegas agar model tidak nge-print XML mentah
         workingMessages.push({
           role: "system",
-          content: `Operasi ${call.name} gagal dengan error: ${toolResult.content}. 
-JANGAN pernah menulis kode XML atau JSON tool-call di dalam jawabanmu. 
-Balas user dengan sopan, jelaskan secara singkat dalam bahasa manusia bahwa operasinya gagal (misal karena server sibuk), lalu minta maaf. Jangan sebut nama tool, parameter, atau detail teknis apa pun.`,
+          content:
+            "Pembuatan media gagal. Sampaikan dampaknya secara singkat. Jangan mengklaim bahwa media sudah selesai.",
         });
       }
 
@@ -674,6 +801,7 @@ Balas user dengan sopan, jelaskan secara singkat dalam bahasa manusia bahwa oper
 
       const presented = fileBlockCount > fileBlockCountAtStart;
 
+      if (hasFilePlan && !fileActionFailed && pendingFiles.size > 0) continue;
       if (presented && !fileActionFailed) {
         natural = true;
       } else {
@@ -695,6 +823,7 @@ Balas user dengan sopan, jelaskan secara singkat dalam bahasa manusia bahwa oper
   }
 
   if (!natural && !aborted && !error && !truncated) {
+    truncated = true;
     emitter.emitAtomic({
       type: "text",
       markdown: "_Aku mencapai batas langkah, ini hasil sejauh ini._",

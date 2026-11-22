@@ -12,14 +12,20 @@ import {
   postMessage,
   regenerateMessage,
   respondClarification,
+  stopTurn,
+  getTurn,
+  replayTurn,
 } from "../controllers/messagesController.js";
-import { messageLimiter } from "../middleware/rateLimit.js"; // Module '"../middleware/rateLimit.js"' has no exported member 'messageLimiter'.
+import { messageLimiter } from "../middleware/rateLimit.js";
 
 export const sessionsRouter = Router();
 
 sessionsRouter.get("/", listSessions);
 sessionsRouter.post("/", createSession);
 sessionsRouter.get("/:id", getSession);
+sessionsRouter.get("/:id/turns/:requestId", getTurn);
+sessionsRouter.get("/:id/turns/:requestId/events", replayTurn);
+sessionsRouter.post("/:id/turns/:requestId/stop", stopTurn);
 sessionsRouter.patch("/:id", patchSession);
 sessionsRouter.delete("/:id", deleteSession);
 sessionsRouter.post("/:id/messages", messageLimiter, postMessage);

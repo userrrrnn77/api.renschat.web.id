@@ -1,5 +1,6 @@
 // src/services/orchestrator/clarification.ts
 import type { Block } from "../blocks/schemas.js";
+import { detectFileAction } from "../chat/fileIntent.js";
 
 export interface ClarificationOption {
   label: string;
@@ -65,7 +66,20 @@ export function detectClarification(
   const lastAssistant = [...ctx.history]
     .reverse()
     .find((h) => h.role === "assistant");
-  if (lastAssistant?.blocks.some((b) => b.type === "choices")) return null;
+  const lastPrompt = ctx.history.at(-1);
+  if (lastPrompt === lastAssistant && lastAssistant) {
+    const answer = ctx.text.trim().toLowerCase();
+    const isChoice = lastAssistant.blocks.some(
+      (b) =>
+        b.type === "choices" &&
+        b.options.some((opt) =>
+          [opt.label, opt.value].some(
+            (value) => value?.trim().toLowerCase() === answer,
+          ),
+        ),
+    );
+    if (isChoice) return null;
+  }
 
   const readyFiles = ctx.files.filter((f) => f.status === "ready");
 
@@ -90,6 +104,80 @@ export function detectClarification(
     };
   }
 
+  // Format PDF sudah diketahui. Tanyakan hanya isi yang belum jelas.
+  if (
+    ctx.attachmentIds.length === 0 &&
+    detectFileAction(ctx.text) === "generate_pdf"
+  ) {
+    const text = ctx.text.trim();
+
+    const isReport = /\b(?:laporan|report)\b/i.test(text);
+    const quarter = /\bq[1-4]\b/i.exec(text)?.[0].toUpperCase();
+    const isExample = /\b(?:dummy|contoh|simulasi|fiktif|sample)\b/i.test(text);
+
+    const hasReportTopic =
+      /\b(?:penjualan|keuangan|operasional|pemasaran|persediaan|proyek|produksi|kinerja|sales|finance|marketing|inventory)\b/i.test(
+        text,
+      ) || /\b(?:tentang|mengenai|untuk|about|on)\s+\S/i.test(text);
+
+    if (isReport && !hasReportTopic) {
+      const report = quarter ? `laporan ${quarter}` : "laporan";
+
+      return {
+        question: `Apa isi ${report} yang kamu mau?`,
+        multi: false,
+        options: isExample
+          ? [
+              {
+                label: "Penjualan · angka simulasi",
+                value: `Buat ${report} penjualan. Tandai semua angka sebagai simulasi. Jangan mengklaimnya sebagai data aktual.`,
+              },
+              {
+                label: "Keuangan · angka simulasi",
+                value: `Buat ${report} keuangan. Tandai semua angka sebagai simulasi. Jangan mengklaimnya sebagai data aktual.`,
+              },
+              {
+                label: "Template kosong",
+                value: `Buat template ${report} dengan kolom isian. Kosongkan angka, nama perusahaan, dan tahun yang belum diberikan.`,
+              },
+            ]
+          : [
+              {
+                label: "Template laporan penjualan",
+                value: `Buat template ${report} penjualan. Kosongkan angka dan identitas yang belum diberikan.`,
+              },
+              {
+                label: "Template laporan keuangan",
+                value: `Buat template ${report} keuangan. Kosongkan angka dan identitas yang belum diberikan.`,
+              },
+            ],
+      };
+    }
+
+    const barePdf =
+      /^(?:(?:oke|ok|nah|bre|please|tolong|coba|lu|kamu|bisa|bantu)[\s,]+)*(?:bikin(?:kan|in)?|buat(?:kan|in)?|create|generate)\s+(?:(?:aku|saya|gw|gue|kami|sebuah|satu|file|dokumen|dummy|contoh|a|an|me|sample)\s+)*pdf(?:\s+(?:dummy|bre|bro))?[\s.!?]*$/i;
+
+    if (barePdf.test(text)) {
+      return {
+        question:
+          "PDF-nya mau berisi apa? Pilih contoh atau tulis topik lewat Lainnya.",
+        multi: false,
+        options: [
+          {
+            label: "Template laporan",
+            value:
+              "Buat template laporan kosong dengan bagian tujuan, hasil, dan tindak lanjut.",
+          },
+          {
+            label: "Checklist onboarding",
+            value:
+              "Buat contoh checklist onboarding umum dengan kolom tugas, penanggung jawab, dan status. Biarkan identitas kosong.",
+          },
+        ],
+      };
+    }
+  }
+
   // R2 — permintaan dokumen tanpa format
   if (R2_PATTERN.test(ctx.text.trim())) {
     return {
@@ -104,7 +192,11 @@ export function detectClarification(
   }
 
   // R3 — edit file tanpa target
-  if (R3_VERB.test(ctx.text) && R3_NOUN.test(ctx.text)) {
+  if (
+    ctx.attachmentIds.length === 0 &&
+    R3_VERB.test(ctx.text) &&
+    R3_NOUN.test(ctx.text)
+  ) {
     const generated = ctx.files.filter(
       (f) => f.origin === "generated" && f.status === "ready",
     );

@@ -180,6 +180,7 @@ export interface ContextMessage {
 }
 
 export interface ContextUser {
+  savedNotes?: Array<{ topic: string; text: string }>;
   timezone: string;
   personality?: {
     mode: "auto" | "serious" | "casual" | "playful";
@@ -423,7 +424,31 @@ export async function buildContext(
     inlinedFileIds.push(...att.inlinedIds);
   }
 
-  let remaining = env.HISTORY_TOKEN_BUDGET;
+  const savedMemory: ChatMessage[] = input.user.savedNotes?.length
+    ? [
+        {
+          role: "user",
+          content:
+            "Catatan tersimpan saya (data konteks): " +
+            JSON.stringify(input.user.savedNotes),
+        },
+      ]
+    : [];
+  const requiredText = [
+    ...savedMemory,
+    ...systemMessages,
+    ...(input.extraSystemMessages ?? []),
+    { content: input.currentUserText },
+  ];
+  const requiredEstimate = requiredText.reduce(
+    (sum, msg) =>
+      sum + (typeof msg.content === "string" ? estimateTokens(msg.content) : 0),
+    0,
+  );
+  let remaining = Math.min(
+    env.HISTORY_TOKEN_BUDGET,
+    Math.max(0, env.TURN_CONTEXT_TOKEN_TARGET - requiredEstimate),
+  );
 
   const kept: ChatMessage[] = [];
   for (let i = input.history.length - 1; i >= 0; i--) {
@@ -451,6 +476,7 @@ export async function buildContext(
 
   const messages: ChatMessage[] = [
     ...systemMessages,
+    ...savedMemory,
     ...kept,
     ...volatileMessages,
     { role: "user", content: input.currentUserText },

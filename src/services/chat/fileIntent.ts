@@ -1,4 +1,4 @@
-export type FileAction = "create_file" | "present_files";
+export type FileAction = "create_file" | "present_files" | "generate_pdf";
 
 function readInstruction(rawText: string): string {
   // Format dari encoder paste/reply RensChat. Hanya baca instruksi user,
@@ -43,8 +43,8 @@ export function detectTerminalIntent(
 export function detectFileAction(rawText: string): FileAction | undefined {
   const command = readInstruction(rawText);
 
-  const wantsCreate =
-    /^(?:bikin(?:kan|in)?|buat(?:kan|in)?|create|generate)\b/i.test(command);
+  const createVerb =
+    /^(?:bikin(?:kan|in)?|buat(?:kan|in)?|create|generate)\b/i.exec(command);
 
   const wantsPresent =
     /^(?:present(?:asikan)?|tampil(?:kan|in)|tunjuk(?:kan|in)|kirim\s+(?:ulang|lagi)|show|resend)\b/i.test(
@@ -54,15 +54,28 @@ export function detectFileAction(rawText: string): FileAction | undefined {
   const hasFilename = /[\w-]+\.[a-z][a-z0-9]{0,9}\b/i.test(command);
   const mentionsFile = /\b(?:files?(?:nya)?|berkas(?:nya)?)\b/i.test(command);
 
-  // PDF/media punya jalur generator sendiri.
-  if (wantsCreate && /\.(?:pdf|png|jpe?g|webp|mp4|webm)\b/i.test(command)) {
-    return undefined;
+  if (createVerb) {
+    const requestedOutput = command.slice(createVerb[0].length);
+
+    // Cocok untuk "buatkan aku file PDF", "bikinkan dummy PDF",
+    // "buat laporan PDF", dan "buat invoice.pdf".
+    const asksForPdf =
+      /^[\s,:]+(?:(?:aku|saya|gw|gue|kami|a|an|me|sebuah|satu|contoh|dummy|sample|file|dokumen|document|laporan|report|draf|draft|template)\s+)*(?:pdf\b|[\w-]+\.pdf\b)/i.test(
+        requestedOutput,
+      );
+
+    if (asksForPdf) return "generate_pdf";
+
+    if (/\.(?:pdf|png|jpe?g|webp|mp4|webm)\b/i.test(command)) {
+      return undefined;
+    }
+
+    if (hasFilename) return "create_file";
   }
 
-  // Urutan penting: "bikin app.tsx dan present filesnya" harus MEMBUAT
-  // file dulu, bukan mencari file lama dengan nama yang sama.
-  if (wantsCreate && hasFilename) return "create_file";
-  if (wantsPresent && (mentionsFile || hasFilename)) return "present_files";
+  if (wantsPresent && (mentionsFile || hasFilename)) {
+    return "present_files";
+  }
 
   return undefined;
 }

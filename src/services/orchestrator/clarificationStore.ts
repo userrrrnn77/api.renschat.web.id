@@ -1,6 +1,7 @@
 // src/services/orchestrator/clarificationStore.ts
 import type { ClarificationQuestion } from "./clarification.js";
-import { logger } from "../../config/logger.js";
+import { TurnQuestionModel } from "../../models/TurnQuestion.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 export class ClarificationTimeoutError extends Error {
   constructor() {
@@ -16,106 +17,58 @@ export class ClarificationAbortedError extends Error {
   }
 }
 
-interface PendingEntry {
-  questionId: string;
+interface QuestionOwner {
   sessionId: string;
   userId: string;
   messageId: string;
-  question: ClarificationQuestion;
-  createdAt: number;
-  resolve: (answer: string[]) => void;
-  reject: (err: unknown) => void;
-  answered: boolean;
 }
 
-const pending = new Map<string, PendingEntry>();
-
-const SWEEP_INTERVAL_MS = 60_000;
-const MAX_AGE_MS = 10 * 60_000;
-
-// Sweep best-effort agar tidak bocor bila resolve/timeout/abort gagal.
-const sweepTimer = setInterval(() => {
-  const now = Date.now();
-  for (const [qid, entry] of pending.entries()) {
-    if (now - entry.createdAt > MAX_AGE_MS) {
-      entry.reject(new ClarificationTimeoutError());
-      pending.delete(qid);
-      logger.warn(
-        { questionId: qid },
-        "clarification store: swept stale entry",
-      );
-    }
-  }
-}, SWEEP_INTERVAL_MS);
-sweepTimer.unref?.();
-
-export function createPending(p: {
-  sessionId: string;
-  userId: string;
-  messageId: string;
-  question: ClarificationQuestion;
-}): {
-  questionId: string;
-  wait: (signal: AbortSignal, timeoutMs: number) => Promise<string[]>;
-} {
+export async function createPending(
+  p: QuestionOwner & { question: ClarificationQuestion },
+  timeoutMs: number,
+) {
   const questionId = crypto.randomUUID();
-  let resolveFn: ((a: string[]) => void) | null = null;
-  let rejectFn: ((err: unknown) => void) | null = null;
-  const promise = new Promise<string[]>((resolve, reject) => {
-    resolveFn = resolve;
-    rejectFn = reject;
-  });
-
-  const entry: PendingEntry = {
-    questionId,
+  const expiresAt = new Date(Date.now() + timeoutMs);
+  await TurnQuestionModel.create({
+    _id: questionId,
     sessionId: p.sessionId,
     userId: p.userId,
     messageId: p.messageId,
-    question: p.question,
-    createdAt: Date.now(),
-    resolve: (a) => resolveFn?.(a),
-    reject: (e) => rejectFn?.(e),
-    answered: false,
-  };
-  pending.set(questionId, entry);
+    ...p.question,
+    state: "waiting",
+    expiresAt,
+    purgeAt: new Date(expiresAt.getTime() + 86400000),
+  });
 
-  const wait = (signal: AbortSignal, timeoutMs: number): Promise<string[]> => {
-    return new Promise<string[]>((resolve, reject) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-
-      const finish = (fn: () => void): void => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-        fn();
-      };
-
-      const onAbort = (): void => {
-        pending.delete(questionId);
-        finish(() => reject(new ClarificationAbortedError()));
-      };
-
-      if (signal.aborted) {
-        onAbort();
-        return;
+  async function wait(signal: AbortSignal): Promise<string[]> {
+    const filter = {
+      _id: questionId,
+      sessionId: p.sessionId,
+      userId: p.userId,
+    };
+    try {
+      while (!signal.aborted) {
+        const record = await TurnQuestionModel.findOne(filter)
+          .read("primary")
+          .lean();
+        if (signal.aborted) break;
+        if (record?.state === "answered" && record.answer?.length)
+          return record.answer;
+        if (!record || record.state === "aborted")
+          throw new ClarificationAbortedError();
+        const remaining = expiresAt.getTime() - Date.now();
+        if (remaining <= 0) throw new ClarificationTimeoutError();
+        await delay(Math.min(750, remaining), undefined, { signal });
       }
-      signal.addEventListener("abort", onAbort, { once: true });
-
-      timer = setTimeout(() => {
-        pending.delete(questionId);
-        finish(() => reject(new ClarificationTimeoutError()));
-      }, timeoutMs);
-      timer.unref?.();
-
-      promise.then(
-        (a) => finish(() => resolve(a)),
-        (e) => finish(() => reject(e)),
-      );
-    });
-  };
-
+    } catch (err) {
+      if (!signal.aborted) throw err;
+    }
+    await TurnQuestionModel.updateOne(
+      { ...filter, state: "waiting" },
+      { $set: { state: "aborted" } },
+    );
+    throw new ClarificationAbortedError();
+  }
   return { questionId, wait };
 }
 
@@ -123,22 +76,42 @@ export type ResolveResult =
   | "ok"
   | "not_found"
   | "forbidden"
-  | "already_answered";
+  | "already_answered"
+  | "invalid_answer";
 
-export function resolvePending(p: {
+export async function resolvePending(p: {
   questionId: string;
   sessionId: string;
   userId: string;
   answer: string[];
-}): ResolveResult {
-  const entry = pending.get(p.questionId);
-  if (!entry) return "not_found";
-  if (entry.sessionId !== p.sessionId || entry.userId !== p.userId) {
-    return "forbidden";
-  }
-  if (entry.answered) return "already_answered";
-  entry.answered = true;
-  pending.delete(p.questionId);
-  entry.resolve(p.answer);
-  return "ok";
+}): Promise<ResolveResult> {
+  const filter = {
+    _id: p.questionId,
+    sessionId: p.sessionId,
+    userId: p.userId,
+  };
+  const record = await TurnQuestionModel.findOne(filter).read("primary").lean();
+  if (!record) return "not_found";
+  const answers = p.answer.map((v) => v.trim());
+  if (
+    !answers.length ||
+    (!record.multi && answers.length !== 1) ||
+    answers.some((v) => !v) ||
+    new Set(answers).size !== answers.length
+  )
+    return "invalid_answer";
+  const sameAnswer = (stored?: string[] | null) =>
+    stored?.length === answers.length &&
+    answers.every((value) => stored.includes(value));
+  if (record.state === "answered")
+    return sameAnswer(record.answer) ? "ok" : "already_answered";
+  const result = await TurnQuestionModel.updateOne(
+    { ...filter, state: "waiting", expiresAt: { $gt: new Date() } },
+    { $set: { state: "answered", answer: answers } },
+  );
+  if (result.modifiedCount === 1) return "ok";
+  const latest = await TurnQuestionModel.findOne(filter).read("primary").lean();
+  if (latest?.state === "answered")
+    return sameAnswer(latest.answer) ? "ok" : "already_answered";
+  return "not_found";
 }

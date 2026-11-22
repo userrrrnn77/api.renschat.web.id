@@ -9,7 +9,7 @@ import { FILE_ICONS } from "../blocks/fileAppearance.js";
 // Side-effect: register tools
 import "./ui.js";
 import "./files.js";
-import "./pdf.js";
+import { PdfDocumentSchema } from "./pdf.js";
 import "./attachments.js";
 import "./terminal.js";
 import "./generateImage.js";
@@ -28,7 +28,10 @@ export type { ToolContext, ToolResult, ToolDef } from "./registry.js";
 function buildModelParameters(
   tool: ReturnType<typeof listTools>[number],
 ): Record<string, unknown> {
-  const schema = z.toJSONSchema(tool.schema, {
+  const modelSchema =
+    tool.name === "generate_pdf" ? PdfDocumentSchema : tool.schema;
+
+  const schema = z.toJSONSchema(modelSchema, {
     target: "draft-7",
     io: "input",
     override: ({ jsonSchema }) => {

@@ -81,30 +81,23 @@ export function truncateResult(
 ): string {
   if (s.length <= maxLen) return s;
 
-  // Strategy 1: cut at last complete JSON boundary
-  const sliced = s.slice(0, maxLen);
-  const lastClose = Math.max(sliced.lastIndexOf("}"), sliced.lastIndexOf("]"));
-  if (lastClose > maxLen * 0.5) {
-    const candidate = sliced.slice(0, lastClose + 1);
-    try {
-      JSON.parse(candidate);
-      return candidate;
-    } catch {
-      // not recoverable — fall through
-    }
+  // Measure the serialized envelope, including escaping and surrogate pairs.
+  if (maxLen < 4) return maxLen >= 1 ? "0" : "";
+  const wrap = (n: number) =>
+    JSON.stringify({
+      ok: false,
+      error: "RESULT_TRUNCATED",
+      preview: s.slice(0, n),
+    });
+  if (wrap(0).length > maxLen) return "null";
+  let lo = 0;
+  let hi = Math.min(s.length, maxLen);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (wrap(mid).length <= maxLen) lo = mid;
+    else hi = mid - 1;
   }
-
-  // Strategy 2: wrap preview in valid JSON envelope
-  const envelope = {
-    ok: false,
-    error: "RESULT_TRUNCATED",
-    message: `Original length ${s.length} exceeds limit ${maxLen}`,
-    preview: sliced.slice(0, Math.max(0, maxLen - 140)),
-  };
-  const out = JSON.stringify(envelope);
-  // Defensive: if envelope itself exceeds maxLen (very small maxLen),
-  // do a hard slice as last resort.
-  return out.length <= maxLen ? out : out.slice(0, maxLen);
+  return wrap(lo);
 }
 
 export function errorResult(

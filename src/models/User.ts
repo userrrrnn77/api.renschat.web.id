@@ -76,6 +76,21 @@ const userSchema = new Schema(
     avatarUrl: { type: String, default: undefined },
     name: { type: String, required: true, trim: true },
     timezone: { type: String, default: "Asia/Jakarta" },
+    savedNotes: {
+      type: [
+        new Schema(
+          {
+            topic: { type: String, required: true },
+            text: { type: String, required: true },
+            source: { type: String, enum: ["user"], required: true },
+            expiresAt: Date,
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
+      select: false,
+    },
     donationCode: { type: String, default: undefined },
     credits: { type: creditsSchema, default: undefined },
     donorSince: { type: Date, default: undefined },

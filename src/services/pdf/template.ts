@@ -72,6 +72,65 @@ blockquote {
   color: #57606a;
 }
 hr { border: 0; border-top: 1px solid #d0d7de; margin: 1.2em 0; }
+body {
+  font-family: Arial, "Noto Sans", sans-serif;
+  color: #202a36;
+  font-size: 10.5pt;
+  line-height: 1.55;
+}
+
+h1 {
+  margin: 0 0 8mm;
+  padding-bottom: 4mm;
+  border-bottom: 2pt solid #264866;
+  color: #172d40;
+  font-size: 22pt;
+  line-height: 1.15;
+}
+
+h2 {
+  margin: 7mm 0 2.5mm;
+  color: #264866;
+  font-size: 13pt;
+}
+
+p {
+  margin: 0 0 3mm;
+  orphans: 3;
+  widows: 3;
+}
+
+table {
+  margin: 3mm 0 6mm;
+  font-size: 9.5pt;
+  font-variant-numeric: tabular-nums;
+}
+
+thead {
+  display: table-header-group;
+}
+
+th {
+  background: #e8eff4;
+  color: #172d40;
+  font-weight: 700;
+}
+
+th, td {
+  border: 0;
+  border-bottom: 0.6pt solid #cbd5dd;
+  padding: 2.3mm 2.5mm;
+  vertical-align: top;
+}
+
+tbody tr:nth-child(even) {
+  background: #f6f8fa;
+}
+
+th, tbody tr:nth-child(even) {
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
 `;
 
 const SANITIZE_OPTIONS: sanitizeHtml.IOptions = {

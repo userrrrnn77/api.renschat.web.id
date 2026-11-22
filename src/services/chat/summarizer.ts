@@ -69,7 +69,6 @@ async function callFastSummary(
       contentLen: content.length,
       reasoningLen: reasoning.length,
       finishReason: res.choices[0]?.finish_reason ?? null,
-      rawMessage: JSON.stringify(msg ?? null).slice(0, 500),
     },
     "summarize: model response",
   );
@@ -191,7 +190,7 @@ async function doSummarize(sessionId: Types.ObjectId): Promise<void> {
   );
 
   let prevSummary = session.summary ?? "";
-  let anySuccess = false;
+  // Commit only after every selected batch contributed to the checkpoint.
 
   for (let b = 0; b < batches.length; b++) {
     const batch = batches[b];
@@ -215,28 +214,26 @@ async function doSummarize(sessionId: Types.ObjectId): Promise<void> {
         { err, sessionId: sid, batch: b + 1 },
         "summarize: batch failed",
       );
-      continue;
+      return;
     }
 
     if (!newSummary) {
       logger.warn(
         { sessionId: sid, batch: b + 1 },
-        "summarize: empty summary from Fast, skipping batch",
+        "summarize: empty summary from Fast, checkpoint unchanged",
       );
-      continue;
+      return;
     }
 
     prevSummary = newSummary;
-    anySuccess = true;
   }
 
-  if (!anySuccess) {
-    logger.warn({ sessionId: sid }, "summarize: no batch succeeded");
-    return;
-  }
-
-  await SessionModel.updateOne(
-    { _id: sessionId },
+  const committed = await SessionModel.updateOne(
+    {
+      _id: sessionId,
+      summaryUpToMessageId: session.summaryUpToMessageId ?? null,
+      summary: session.summary ?? { $in: [null, ""] },
+    },
     {
       $set: {
         summary: prevSummary,
@@ -244,6 +241,7 @@ async function doSummarize(sessionId: Types.ObjectId): Promise<void> {
       },
     },
   );
+  if (committed.matchedCount !== 1) return;
   await MessageModel.updateMany(
     { _id: { $in: cut.map((x) => x.id) } },
     { $set: { summarized: true } },

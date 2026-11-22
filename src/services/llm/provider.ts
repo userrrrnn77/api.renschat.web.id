@@ -38,14 +38,15 @@ export interface LlmProvider {
   ): AsyncGenerator<NormalizedChunk, void, void>;
 }
 
+import { metered } from "./turnUsage.js";
+import { env } from "../../config/env.js";
+import { OpenAICompatProvider } from "./providers/openaiCompat.js";
+import { NvidiaProvider } from "./providers/nvidia.js";
+
 export function getProvider(): LlmProvider {
-  // Dynamic import untuk menghindari sirkular dependency
-  if (process.env.LLM_PROVIDER === "openai_compat") {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { OpenAICompatProvider } = require("./providers/openaiCompat.js");
-    return new OpenAICompatProvider();
-  }
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { NvidiaProvider } = require("./providers/nvidia.js");
-  return new NvidiaProvider();
+  return metered(
+    env.LLM_PROVIDER === "openai_compat"
+      ? new OpenAICompatProvider()
+      : new NvidiaProvider(),
+  );
 }

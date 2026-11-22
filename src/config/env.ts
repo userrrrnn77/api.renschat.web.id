@@ -63,6 +63,7 @@ const EnvSchema = z
 
     // RAG (Phase 2)
     RAG_ENABLED: BoolStr.default(true),
+    DOCUMENT_REVIEW_ENABLED: BoolStr.default(false),
     RAG_SMART_EMBEDDING: BoolStr.default(true),
     RAG_TOP_K: IntStr.positive().max(50).default(6),
     RAG_MIN_SIM: z.coerce.number().min(0).max(1).default(0.3),
@@ -93,8 +94,12 @@ const EnvSchema = z
 
     // Limits
     MAX_TOOL_ITERATIONS: IntStr.positive().default(8),
+    TURN_MAX_TOOL_CALLS: IntStr.positive().max(128).default(16),
+    TURN_OUTPUT_TOKEN_BUDGET: IntStr.positive().default(65536),
+    TURN_AGENT_TIMEOUT_MS: IntStr.positive().max(3600000).default(900000),
     MAX_OUTPUT_TOKENS: IntStr.positive().default(4096),
     HISTORY_TOKEN_BUDGET: IntStr.positive().default(24_000),
+    TURN_CONTEXT_TOKEN_TARGET: IntStr.positive().default(48000),
     ATTACH_INLINE_TOKEN_BUDGET: IntStr.positive().default(12_000),
     MAX_UPLOAD_MB: IntStr.positive().default(20),
     MAX_OCR_PAGES: IntStr.positive().default(15),
