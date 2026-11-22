@@ -31,7 +31,7 @@ export async function consumeCredit(
   const updated = await UserModel.findOneAndUpdate(
     { _id: userId, [CREDIT_PATH[key]]: { $gt: 0 } },
     { $inc: { [CREDIT_PATH[key]]: -1 } },
-    { new: true },
+    	{ returnDocument: "after" },
   ).lean();
   if (!updated) return false;
 

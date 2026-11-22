@@ -187,7 +187,7 @@ export async function patchSession(req: Request, res: Response): Promise<void> {
   const s = await SessionModel.findOneAndUpdate(
     { _id: id, userId: getUserId(res) },
     update,
-    { new: true },
+    { returnDocument: "after" },
   ).lean();
   if (!s) throw AppError.notFound();
 

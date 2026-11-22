@@ -57,7 +57,7 @@ export async function updatePreferences(
   const user = await UserModel.findByIdAndUpdate(
     userId,
     { $set: update },
-    { new: true, select: "personality styleProfile" },
+    { returnDocument: "after", select: "personality styleProfile" },
   ).lean();
 
   if (!user) throw AppError.unauthorized();

@@ -57,7 +57,7 @@ export async function executeOwned<
           leaseUntil: { $gt: new Date() },
         },
         { $set: { leaseUntil: lease() } },
-        { new: true },
+        { returnDocument: "after" },
       )
         .select("state")
         .lean();

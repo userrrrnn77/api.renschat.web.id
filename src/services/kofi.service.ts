@@ -82,7 +82,7 @@ export async function getOrCreateDonationCode(
       const updated = await UserModel.findOneAndUpdate(
         { _id: userId, donationCode: null },
         { $set: { donationCode: code } },
-        { new: true },
+        { returnDocument: "after" },
       ).lean();
       if (updated?.donationCode) return updated.donationCode;
 
@@ -283,7 +283,7 @@ export async function claimDonation(
       const claimed = await DonationEventModel.findOneAndUpdate(
         { _id: eventDoc._id, status: "unclaimed" },
         { $set: { status: "credited", userId, creditsGranted: delta } },
-        { session, new: true },
+        { session, returnDocument: "after" },
       );
       if (!claimed) throw AppError.claimNotFound();
 
