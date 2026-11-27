@@ -44,6 +44,7 @@ export interface StorageProvider {
   ): Promise<PresignedPut>;
   /** Presigned GET untuk <img>/<video> FE (§7.4). Key tidak pernah ke FE. */
   presignGet(key: string, opts: PresignGetOptions): Promise<string>;
+  writeAt(key: string, bytes: Uint8Array, mime: string): Promise<void>;
   head(key: string): Promise<StorageHeadResult | null>;
   getStream(key: string): Promise<ReadableStream<Uint8Array>>;
   /** Kalau maxBytes undefined → baca seluruh objek. */

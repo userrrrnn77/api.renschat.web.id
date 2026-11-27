@@ -4,6 +4,7 @@ import { MessageModel } from "../models/Message.js";
 import { GenerationJobModel } from "../models/GenerationJob.js";
 import { UserModel } from "../models/User.js";
 import { env } from "../config/env.js";
+import { TurnUsageModel } from "../models/TurnUsage.js";
 
 export interface DailyUsage {
   day: string; // YYYY-MM-DD di timezone user
@@ -194,4 +195,135 @@ export async function buildUsageReport(
   );
 
   return { timezone, month, windowDays: WINDOW_DAYS, total, daily };
+}
+
+export interface CostTotals {
+  turns: number;
+  modelCalls: number;
+  unreportedCalls: number;
+  /** null = tidak ada turn yang melaporkan usage (bukan nol). */
+  reportedTokens: number | null;
+  estimatedTokens: number;
+  /** null = biaya tidak diketahui untuk semua turn pada periode ini. */
+  estimatedUsd: number | null;
+  unpricedTurns: number;
+}
+
+export interface DailyCost extends CostTotals {
+  day: string;
+}
+
+export interface CostReport {
+  timezone: string;
+  windowDays: number;
+  currency: "USD";
+  basis: "estimate";
+  total: CostTotals;
+  daily: DailyCost[];
+}
+
+interface CostRow {
+  _id: string;
+  turns: number;
+  modelCalls: number;
+  unreportedCalls: number;
+  reportedTokens: number;
+  reportedTurns: number;
+  estimatedTokens: number;
+  knownUsd: number;
+  pricedTurns: number;
+  unpricedTurns: number;
+}
+
+function toTotals(r: Omit<CostRow, "_id">): CostTotals {
+  return {
+    turns: r.turns,
+    modelCalls: r.modelCalls,
+    unreportedCalls: r.unreportedCalls,
+    reportedTokens:
+      r.turns === 0 ? 0 : r.reportedTurns > 0 ? r.reportedTokens : null,
+    estimatedTokens: r.estimatedTokens,
+    estimatedUsd: r.turns === 0 ? 0 : r.pricedTurns > 0 ? r.knownUsd : null,
+    unpricedTurns: r.unpricedTurns,
+  };
+}
+
+/**
+ * Rollup biaya harian milik user yang sedang login (userId dari auth).
+ * Biaya tak diketahui tetap null; tidak pernah dikonversi menjadi 0.
+ */
+export async function buildCostReport(
+  userId: Types.ObjectId,
+): Promise<CostReport> {
+  const timezone = await getUserTimezone(userId);
+  const days = lastNDaysInTz(timezone, WINDOW_DAYS);
+  const since = new Date(Date.now() - (WINDOW_DAYS + 1) * 24 * 60 * 60 * 1000);
+
+  const rows = await TurnUsageModel.aggregate<CostRow>([
+    { $match: { userId, at: { $gte: since } } },
+    {
+      $addFields: {
+        day: {
+          $dateToString: { format: "%Y-%m-%d", date: "$at", timezone },
+        },
+      },
+    },
+    {
+      $group: {
+        _id: "$day",
+        turns: { $sum: 1 },
+        modelCalls: { $sum: "$modelCalls" },
+        unreportedCalls: { $sum: "$unreportedCalls" },
+        reportedTokens: { $sum: "$reportedTokens" },
+        reportedTurns: {
+          $sum: { $cond: [{ $isNumber: "$reportedTokens" }, 1, 0] },
+        },
+        estimatedTokens: { $sum: "$estimatedTokens" },
+        knownUsd: { $sum: "$estimatedUsd" },
+        pricedTurns: {
+          $sum: { $cond: [{ $isNumber: "$estimatedUsd" }, 1, 0] },
+        },
+        unpricedTurns: {
+          $sum: { $cond: [{ $isNumber: "$estimatedUsd" }, 0, 1] },
+        },
+      },
+    },
+  ]);
+
+  const byDay = new Map(rows.map((r) => [r._id, r]));
+  const empty: Omit<CostRow, "_id"> = {
+    turns: 0,
+    modelCalls: 0,
+    unreportedCalls: 0,
+    reportedTokens: 0,
+    reportedTurns: 0,
+    estimatedTokens: 0,
+    knownUsd: 0,
+    pricedTurns: 0,
+    unpricedTurns: 0,
+  };
+
+  const acc = { ...empty };
+  const daily: DailyCost[] = days.map((day) => {
+    const row = byDay.get(day) ?? empty;
+    acc.turns += row.turns;
+    acc.modelCalls += row.modelCalls;
+    acc.unreportedCalls += row.unreportedCalls;
+    acc.reportedTokens += row.reportedTokens;
+    acc.reportedTurns += row.reportedTurns;
+    acc.estimatedTokens += row.estimatedTokens;
+    acc.knownUsd += row.knownUsd;
+    acc.pricedTurns += row.pricedTurns;
+    acc.unpricedTurns += row.unpricedTurns;
+    return { day, ...toTotals(row) };
+  });
+
+  return {
+    timezone,
+    windowDays: WINDOW_DAYS,
+    currency: "USD",
+    basis: "estimate",
+    total: toTotals(acc),
+    daily,
+  };
 }

@@ -1,3 +1,5 @@
+import { readSessionFile } from "./attachmentBytes.js";
+import { extractPptx } from "../ingest/extractors/pptx.js";
 // src/services/tools/attachments.ts
 
 import { z } from "zod";
@@ -14,6 +16,7 @@ import { retrieveRelevantChunks } from "../rag/retriever.js";
 
 const ReadAttachmentSchema = z.object({
   fileId: z.string(),
+  chunkIndex: z.number().int().nonnegative().optional().describe("idx from search_attachment; offset becomes relative to this chunk."),
   offset: z.number().int().min(0).optional(),
   maxChars: z.number().int().min(100).max(20_000).optional(),
 });
@@ -49,10 +52,19 @@ registerTool({
       });
     }
 
-    const chunks = await ChunkModel.find({ fileId: doc._id })
-      .sort({ idx: 1 })
-      .lean();
-    const full = chunks.map((c) => c.text).join("");
+    const chunks = await ChunkModel.find({
+      fileId: doc._id,
+      ...(a.chunkIndex !== undefined ? { idx: a.chunkIndex } : {}),
+    }).sort({ idx: 1 }).lean();
+    let full: string;
+    if (chunks.length) {
+      full = chunks.map(c => c.text).join("");
+    } else if (a.chunkIndex === undefined && /\.pptx$/i.test(doc.name)) {
+      const { bytes } = await readSessionFile(a.fileId, ctx);
+      full = (await extractPptx(Buffer.from(bytes), env.MAX_DOC_CHARS)).text;
+    } else {
+      return errorResult("NO_TEXT", "Teks/chunk tidak tersedia untuk file ini.");
+    }
     const offset = a.offset ?? 0;
     const maxChars = a.maxChars ?? 8000;
     const slice = full.slice(offset, offset + maxChars);
@@ -60,10 +72,12 @@ registerTool({
     return okResult({
       text: slice,
       offset,
+      file: doc.name,
+      chunkIndex: a.chunkIndex,
       returned: slice.length,
       total: full.length,
       truncated: offset + slice.length < full.length,
-    });
+    }, 64000);
   },
 });
 
@@ -100,6 +114,7 @@ registerTool({
       });
       const hits = chunks.map((c) => ({
         fileId: c.fileId,
+        fileName: c.fileName,
         idx: c.idx,
         score: c.rrf,
         text: c.text.slice(0, 800),
@@ -108,7 +123,7 @@ registerTool({
       return okResult({
         hits,
         mode: env.EMBEDDING_ENABLED ? "hybrid" : "text",
-      });
+      }, 32000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return errorResult("SEARCH_FAILED", msg);

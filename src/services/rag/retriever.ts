@@ -127,6 +127,7 @@ export async function retrieveRelevantChunks(
       { ...baseFilter, $text: { $search: question } },
       { score: { $meta: "textScore" } },
     )
+      .select({ fileId: 1, idx: 1, text: 1 })
       .sort({ score: { $meta: "textScore" } })
       .limit(topK * 3)
       .lean()) as unknown as RawTextChunk[];

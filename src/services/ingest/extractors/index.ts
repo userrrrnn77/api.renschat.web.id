@@ -1,3 +1,5 @@
+import { extractPptx } from "./pptx.js";
+import { env } from "../../../config/env.js";
 // src/services/ingest/extractors/index.ts
 
 import { extractPlainText } from "./text.js";
@@ -9,6 +11,7 @@ import {
   extractXlsx,
 } from "./office.js";
 import { extractPdf } from "./pdf.js";
+import { extractLegacyPpt } from "./legacyPpt.js";
 import { extractImage } from "./image.js";
 
 export interface ExtractResult {
@@ -82,7 +85,9 @@ export async function extract(
   if (ext === "xlsx") return await extractXlsx(buf);
   if (ext === "xls") return extractXls(buf);
   if (ext === "csv") return extractCsv(buf);
-  if (["pptx", "odt", "odp", "rtf", "ppt"].includes(ext)) {
+  if (ext === "ppt") return extractLegacyPpt(buf);
+  if (ext === "pptx") return extractPptx(buf, env.MAX_DOC_CHARS);
+  if (["odt", "odp", "rtf"].includes(ext)) {
     return await extractOfficeText(buf);
   }
 
@@ -90,5 +95,12 @@ export async function extract(
     return extractPlainText(buf, name);
   }
 
+  // Browsers may report source code as generic binary. Check actual UTF-8.
+  if ((!mime || mime === "application/octet-stream") && !buf.some(byte => byte < 32 && ![9,10,12,13].includes(byte))) {
+    try {
+      new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      return extractPlainText(buf, name);
+    } catch { /* unsupported binary */ }
+  }
   throw new Error(`Unsupported file type: ${mime || ext}`);
 }

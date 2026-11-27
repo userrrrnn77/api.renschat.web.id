@@ -53,7 +53,7 @@ const EnvSchema = z
     MODEL_FAST: z.string().default("nvidia/nemotron-3.5-lightning-30b-a3b"),
     MODEL_SUMMARY: z.string().optional(),
     MODEL_SAFETY: z.string().default("nvidia/nemotron-3.5-content-safety"),
-    SAFETY_ENABLED: BoolStr.default(false),
+    SAFETY_ENABLED: BoolStr.default(true),
     SHOW_REASONING: BoolStr.default(false),
     TOOL_MODE: z.enum(["native", "json"]).default("native"),
 
@@ -75,6 +75,11 @@ const EnvSchema = z
     EMBEDDING_ENABLED: BoolStr.default(false),
     EMBEDDING_MODEL: z.string().default("nvidia/nemotron-3.5-embed-8b"),
     EMBEDDING_DIM: IntStr.positive().default(4096),
+    // Phase 2: batas slot eksekusi turn aktif (per user + global).
+    TURN_SLOT_USER_MAX: IntStr.positive().default(2),
+    TURN_SLOT_GLOBAL_MAX: IntStr.positive().default(3),
+    TURN_SLOT_TTL_MS: IntStr.positive().default(90_000),
+    TURN_SLOT_HEARTBEAT_MS: IntStr.positive().default(15_000),
     EMBEDDING_BATCH_SIZE: IntStr.positive().max(128).default(32),
 
     // timeout, retry & concurrency control.
@@ -114,12 +119,26 @@ const EnvSchema = z
     R2_PUBLIC_URL: z.string().min(1).optional(),
     REDIS_URL: z.string().url().optional(),
 
+    // Semantic Answer Cache (Phase 9)
+    SEMANTIC_CACHE_ENABLED: BoolStr.default(false),
+    SEMANTIC_CACHE_THRESHOLD: z.coerce.number().min(0).max(1).default(0.9),
+    SEMANTIC_CACHE_TTL_SECONDS: IntStr.positive()
+      .max(30 * 24 * 60 * 60)
+      .default(7 * 24 * 60 * 60),
+    SEMANTIC_CACHE_MAX_ENTRIES: IntStr.positive().max(1000).default(20),
+
     // Prompt Cache (Phase 2)
     PROMPT_CACHE_ENABLED: BoolStr.default(true),
     PROMPT_CACHE_TTL_SECONDS: IntStr.positive()
       .max(7 * 24 * 60 * 60)
       .default(24 * 60 * 60),
     PROMPT_CACHE_MAX_BYTES: IntStr.positive().default(262_144),
+
+    // Auth sessions (Phase 10)
+    AUTH_ACCESS_TTL_SECONDS: IntStr.positive().default(900),
+    AUTH_REFRESH_TTL_SECONDS: IntStr.positive().default(30 * 24 * 60 * 60),
+    AUTH_REFRESH_GRACE_SECONDS: IntStr.positive().default(30),
+    AUTH_CACHE_TTL_SECONDS: IntStr.positive().default(30),
 
     // Rate limit Redis fallback (Phase 7)
     RATE_LIMIT_REDIS_TIMEOUT_MS: IntStr.positive().max(10_000).default(1500),
@@ -136,6 +155,9 @@ const EnvSchema = z
     ASSET_URL_TTL_SECONDS: IntStr.positive().default(3600),
     CRON_SECRET: z.string().min(16).optional(),
     ENABLE_IN_PROCESS_SCHEDULER: BoolStr.default(false),
+
+    // Observability (Phase 4)
+    METRICS_TOKEN: z.string().min(16).optional(),
 
     // Media generation — image, entitlement, budget (Fase 2)
     MEDIA_ENABLED: BoolStr.default(true),
@@ -210,6 +232,19 @@ const EnvSchema = z
     SANDBOX_IMAGE: z.string().min(1).default("renschat-sandbox"),
     SANDBOX_TIMEOUT_MS: IntStr.positive().default(120000),
     PY_VIDEO_LOW_RES: BoolStr.default(false),
+
+    // Worker lokal (Phase 12)
+    WORKER_ENABLED: BoolStr.default(false),
+    WORKER_ID: z.string().min(1).optional(),
+    WORKER_LEASE_MS: IntStr.positive().default(90_000),
+    WORKER_HEARTBEAT_MS: IntStr.positive().default(30_000),
+    WORKER_POLL_MS: IntStr.positive().default(2_000),
+    WORKER_MAX_ATTEMPTS: IntStr.positive().default(3),
+    WORKER_CONCURRENCY_INGEST: IntStr.positive().default(2),
+    WORKER_CONCURRENCY_EMBED: IntStr.positive().default(2),
+    WORKER_CONCURRENCY_GENERATION: IntStr.positive().default(2),
+    WORKER_CONCURRENCY_SUMMARY: IntStr.positive().default(1),
+    WORKER_DRAIN_MS: IntStr.positive().default(20_000),
   })
   .superRefine((val, ctx) => {
     if (val.LLM_PROVIDER === "openai_compat") {

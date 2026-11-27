@@ -16,6 +16,30 @@ const sessionSchema = new Schema(
       ref: "Message",
       default: null,
     },
+    memoryEpisodes: {
+      type: [
+        new Schema(
+          {
+            topic: { type: String, required: true },
+            summary: { type: String, required: true },
+            messageStartId: {
+              type: Types.ObjectId,
+              ref: "Message",
+              default: null,
+            },
+            messageEndId: {
+              type: Types.ObjectId,
+              ref: "Message",
+              default: null,
+            },
+            turnCount: { type: Number, default: 0, min: 0 },
+            updatedAt: { type: Date, default: () => new Date() },
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
+    },
     pinned: { type: Boolean, default: false },
     archived: { type: Boolean, default: false },
     lastMessageAt: { type: Date, default: () => new Date() },

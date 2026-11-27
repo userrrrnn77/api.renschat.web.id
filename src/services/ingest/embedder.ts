@@ -4,6 +4,12 @@ import { Types } from "mongoose";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { ChunkModel } from "../../models/Chunk.js";
+import { ChunkVectorModel } from "../../models/ChunkVector.js";
+import {
+  embeddingResolver,
+  buildEmbeddingCacheKey,
+  EMBEDDING_PREPROCESS_VERSION,
+} from "./embeddingCache.js";
 
 const EMBEDDING_PATH = "/embeddings";
 const MAX_INPUT_CHARS = 8_000;
@@ -20,10 +26,13 @@ interface EmbedResponse {
  * Error terklasifikasi untuk embedding.
  * - `retriable`: boleh di-retry (429/5xx/timeout/network).
  * - `aborted`: user/signal abort — jangan retry, jangan dianggap kegagalan server.
+ * - `unavailable`: provider mengembalikan 404/410 (model dihapus/dihentikan).
+ *   Non-retriable dan dicatat sebagai status terdegradasi.
  */
 export class EmbeddingError extends Error {
   readonly retriable: boolean;
   readonly aborted: boolean;
+  readonly unavailable: boolean;
   readonly status?: number;
 
   constructor(
@@ -31,6 +40,7 @@ export class EmbeddingError extends Error {
     opts: {
       retriable?: boolean;
       aborted?: boolean;
+      unavailable?: boolean;
       status?: number;
       cause?: unknown;
     } = {},
@@ -39,11 +49,38 @@ export class EmbeddingError extends Error {
     this.name = "EmbeddingError";
     this.retriable = opts.retriable ?? false;
     this.aborted = opts.aborted ?? false;
+    this.unavailable = opts.unavailable ?? false;
     if (opts.status !== undefined) this.status = opts.status;
     if (opts.cause !== undefined) {
       (this as { cause?: unknown }).cause = opts.cause;
     }
   }
+}
+
+export interface EmbeddingDegradationState {
+  model: string;
+  dim: number;
+  status: number;
+  detectedAt: Date;
+}
+
+let degraded: EmbeddingDegradationState | null = null;
+
+/**
+ * Status terdegradasi yang aktif saat ini. `null` berarti belum ada
+ * kegagalan permanen untuk konfigurasi model+dimensi yang sedang dipakai.
+ * Hanya menyimpan identitas model+dimensi yang gagal, bukan isi request.
+ */
+export function getEmbeddingDegradation(): EmbeddingDegradationState | null {
+  return degraded;
+}
+
+/**
+ * Reset status terdegradasi. Dipakai oleh probe / script backfill sebelum
+ * mencoba lagi setelah operator mengganti model atau memperbaiki akun.
+ */
+export function resetEmbeddingDegradation(): void {
+  degraded = null;
 }
 
 function abortError(): EmbeddingError {
@@ -138,6 +175,28 @@ function classifyHttpError(status: number): EmbeddingError {
       retriable: true,
       status,
     });
+  }
+  if (status === 404 || status === 410) {
+    if (!degraded || degraded.model !== env.EMBEDDING_MODEL) {
+      degraded = {
+        model: env.EMBEDDING_MODEL,
+        dim: env.EMBEDDING_DIM,
+        status,
+        detectedAt: new Date(),
+      };
+      logger.warn(
+        {
+          model: env.EMBEDDING_MODEL,
+          dim: env.EMBEDDING_DIM,
+          status,
+        },
+        "embedding provider marked unavailable; falling back to text-only search",
+      );
+    }
+    return new EmbeddingError(
+      `embedding HTTP ${status} (model unavailable)`,
+      { retriable: false, unavailable: true, status },
+    );
   }
   return new EmbeddingError(`embedding HTTP ${status}`, {
     retriable: false,
@@ -250,23 +309,26 @@ async function callOnce(
   return sorted.map((d) => d.embedding);
 }
 
-/**
- * Embed array of texts via NVIDIA /embeddings. Order dijamin sama dengan
- * input. Retry terbatas + hanya untuk error retriable; user abort
- * langsung throw. Semaphore global membatasi request paralel ke provider.
- */
-export async function embedTexts(
+async function embedBatchWithRetry(
   inputs: string[],
   inputType: EmbedInputType,
   signal?: AbortSignal,
 ): Promise<number[][]> {
-  if (!env.EMBEDDING_ENABLED) {
-    throw new EmbeddingError("embedding disabled", { retriable: false });
+  if (
+    degraded &&
+    degraded.model === env.EMBEDDING_MODEL &&
+    degraded.dim === env.EMBEDDING_DIM
+  ) {
+    throw new EmbeddingError(
+      `embedding provider unavailable (cached HTTP ${degraded.status})`,
+      {
+        retriable: false,
+        unavailable: true,
+        status: degraded.status,
+      },
+    );
   }
-  if (inputs.length === 0) return [];
-  if (signal?.aborted) throw abortError();
 
-  const safeInputs = inputs.map(truncateInput);
   const maxAttempts = Math.max(1, env.EMBEDDING_MAX_ATTEMPTS);
 
   await sem.acquire(signal);
@@ -275,7 +337,7 @@ export async function embedTexts(
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (signal?.aborted) throw abortError();
       try {
-        return await callOnce(safeInputs, inputType, signal);
+        return await callOnce(inputs, inputType, signal);
       } catch (err) {
         const e =
           err instanceof EmbeddingError ? err : classifyFetchError(err, signal);
@@ -303,13 +365,65 @@ export async function embedTexts(
 }
 
 /**
+ * Embed array of texts via NVIDIA /embeddings. Order dijamin sama dengan
+ * input. Reuse cache Redis ber-TTL + single-flight per digest input.
+ * Retry terbatas + hanya untuk error retriable; user abort langsung throw.
+ * Semaphore global membatasi request paralel ke provider.
+ */
+export async function embedTexts(
+  inputs: string[],
+  inputType: EmbedInputType,
+  signal?: AbortSignal,
+): Promise<number[][]> {
+  if (!env.EMBEDDING_ENABLED) {
+    throw new EmbeddingError("embedding disabled", { retriable: false });
+  }
+  if (inputs.length === 0) return [];
+  if (signal?.aborted) throw abortError();
+
+  const safeInputs = inputs.map(truncateInput);
+  const keys = safeInputs.map((text) =>
+    buildEmbeddingCacheKey({
+      text,
+      inputType,
+      model: env.EMBEDDING_MODEL,
+      dim: env.EMBEDDING_DIM,
+      preprocessingVersion: EMBEDDING_PREPROCESS_VERSION,
+    }),
+  );
+
+  const vectors = await embeddingResolver.resolve(
+    keys,
+    safeInputs,
+    (missingTexts) => embedBatchWithRetry(missingTexts, inputType, signal),
+  );
+
+  for (const vec of vectors) {
+    if (vec.length !== env.EMBEDDING_DIM) {
+      throw new EmbeddingError(
+        `embedding dim mismatch: expected ${env.EMBEDDING_DIM}, got ${vec.length}`,
+        { retriable: false },
+      );
+    }
+  }
+
+  return vectors;
+}
+
+/**
  * Embed chunks dan update dokumennya. Per batch:
  * - sukses → set embedding di Mongo.
  * - gagal non-abort → biarkan unembedded (RAG $text fallback tetap jalan).
  * - abort → return cepat dengan `aborted: true` dan embedded partial.
  */
 export async function embedAndStoreChunks(
-  chunks: Array<{ _id: Types.ObjectId; text: string }>,
+  chunks: Array<{
+    _id: Types.ObjectId;
+    text: string;
+    fileId?: Types.ObjectId;
+    sessionId?: Types.ObjectId;
+    idx?: number;
+  }>,
 ): Promise<{ embedded: number; failed: number; aborted: boolean }> {
   if (!env.EMBEDDING_ENABLED || chunks.length === 0) {
     return { embedded: 0, failed: 0, aborted: false };
@@ -325,20 +439,95 @@ export async function embedAndStoreChunks(
     try {
       const vecs = await embedTexts(texts, "passage");
       const now = new Date();
+
+      const missingMetaIds = batch
+        .filter(
+          (c) =>
+            c.fileId === undefined ||
+            c.sessionId === undefined ||
+            c.idx === undefined,
+        )
+        .map((c) => c._id);
+
+      const metaById = new Map<
+        string,
+        {
+          fileId: Types.ObjectId;
+          sessionId: Types.ObjectId;
+          idx: number;
+        }
+      >();
+
+      if (missingMetaIds.length > 0) {
+        const docs = (await ChunkModel.find({
+          _id: { $in: missingMetaIds },
+        })
+          .select({ _id: 1, fileId: 1, sessionId: 1, idx: 1 })
+          .lean()) as unknown as Array<{
+          _id: Types.ObjectId;
+          fileId: Types.ObjectId;
+          sessionId: Types.ObjectId;
+          idx: number;
+        }>;
+        for (const doc of docs) {
+          metaById.set(String(doc._id), {
+            fileId: doc.fileId,
+            sessionId: doc.sessionId,
+            idx: doc.idx,
+          });
+        }
+      }
+
       await Promise.all(
-        batch.map((c, j) =>
-          ChunkModel.updateOne(
+        batch.map(async (c, j) => {
+          const vector = vecs[j];
+          if (!vector) {
+            throw new Error(`missing embedding vector at index ${j}`);
+          }
+
+          await ChunkModel.updateOne(
             { _id: c._id },
             {
               $set: {
-                embedding: vecs[j],
+                embedding: vector,
                 embeddingModel: env.EMBEDDING_MODEL,
                 embeddedAt: now,
               },
             },
-          ),
-        ),
+          );
+
+          const meta =
+            c.fileId !== undefined &&
+            c.sessionId !== undefined &&
+            c.idx !== undefined
+              ? {
+                  fileId: c.fileId,
+                  sessionId: c.sessionId,
+                  idx: c.idx,
+                }
+              : metaById.get(String(c._id));
+
+          if (meta) {
+            await ChunkVectorModel.updateOne(
+              { chunkId: c._id },
+              {
+                $set: {
+                  chunkId: c._id,
+                  fileId: meta.fileId,
+                  sessionId: meta.sessionId,
+                  idx: meta.idx,
+                  embedding: vector,
+                  embeddingModel: env.EMBEDDING_MODEL,
+                  dimension: vector.length,
+                  embeddedAt: now,
+                },
+              },
+              { upsert: true },
+            );
+          }
+        }),
       );
+
       embedded += batch.length;
     } catch (err) {
       if (err instanceof EmbeddingError && err.aborted) {

@@ -1,5 +1,9 @@
 // src/services/generation/job.runner.ts
-import { GenerationJobModel } from "../../models/GenerationJob.js";
+import { Types, type HydratedDocument } from "mongoose";
+import {
+  GenerationJobModel,
+  type IGenerationJob,
+} from "../../models/GenerationJob.js";
 import { refundJobCredits } from "../credits.service.js";
 import { logger } from "../../config/logger.js";
 import { env } from "../../config/env.js";
@@ -16,8 +20,10 @@ const RECOVERY_INTERVAL_MS = 5 * 60_000;
 export async function recoverStaleJobs(): Promise<void> {
   const cutoff = new Date(Date.now() - env.JOB_STALE_MS);
   const stale = await GenerationJobModel.find({
-    status: { $in: ["queued", "running"] },
-    queuedAt: { $lt: cutoff },
+    $or: [
+      { status: "queued", queuedAt: { $lt: cutoff } },
+      { status: "running", leaseUntil: { $lt: cutoff } },
+    ],
   }).lean();
 
   if (stale.length === 0) return;
@@ -101,4 +107,64 @@ export function stopJobRecoveryScheduler(): void {
     recoveryTimer = null;
     logger.info("job recovery scheduler stopped");
   }
+}
+
+// ── Worker claim (Phase 12) ───────────────────────────────────────────────
+
+export async function claimNextGenerationJob(
+  workerId: string,
+  leaseMs: number,
+): Promise<HydratedDocument<IGenerationJob> | null> {
+  const now = new Date();
+  const leaseUntil = new Date(now.getTime() + leaseMs);
+  const job = (await GenerationJobModel.findOneAndUpdate(
+    {
+      $or: [
+        { status: "queued" },
+        { status: "running", leaseUntil: { $lt: now } },
+      ],
+    },
+    [
+      {
+        $set: {
+          status: "running",
+          leaseOwner: workerId,
+          leaseUntil,
+          heartbeatAt: now,
+          attempts: { $add: [{ $ifNull: ["$attempts", 0] }, 1] },
+          startedAt: { $ifNull: ["$startedAt", now] },
+        },
+      },
+    ],
+    { sort: { queuedAt: 1 }, returnDocument: "after", updatePipeline: true },
+  )) as HydratedDocument<IGenerationJob> | null;
+  return job;
+}
+
+export async function renewGenerationLease(
+  jobId: Types.ObjectId,
+  workerId: string,
+  leaseMs: number,
+): Promise<boolean> {
+  const now = new Date();
+  const res = await GenerationJobModel.updateOne(
+    { _id: jobId, leaseOwner: workerId, status: "running" },
+    {
+      $set: {
+        leaseUntil: new Date(now.getTime() + leaseMs),
+        heartbeatAt: now,
+      },
+    },
+  );
+  return (res.modifiedCount ?? 0) > 0;
+}
+
+export async function releaseGenerationLease(
+  jobId: Types.ObjectId,
+  workerId: string,
+): Promise<void> {
+  await GenerationJobModel.updateOne(
+    { _id: jobId, leaseOwner: workerId },
+    { $set: { leaseOwner: null, leaseUntil: null } },
+  );
 }

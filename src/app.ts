@@ -14,6 +14,7 @@ import { logger } from "./config/logger.js";
 import { AppError } from "./middleware/error.js";
 import indexRoutes from "./routes/index.js";
 import { internalRouter } from "./routes/internal.js";
+import { requestContext, traceIdOf } from "./middleware/requestContext.js";
 
 import path from "node:path";
 
@@ -32,11 +33,18 @@ export function buildApp(): express.Express {
     cors({
       origin: env.CLIENT_ORIGIN,
       credentials: true,
+      exposedHeaders: ["X-Request-Id"],
     }),
   );
   app.use(cookieParser());
   app.use(express.json({ limit: "2mb" }));
-  app.use(pinoHttp({ logger }));
+  app.use(requestContext);
+  app.use(
+    pinoHttp({
+      logger,
+      genReqId: (_req, res) => traceIdOf(res),
+    }),
+  );
 
   app.use(express.static(path.join(process.cwd(), "public")));
 

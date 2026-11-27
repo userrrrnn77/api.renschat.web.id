@@ -7,12 +7,13 @@ import type { SourcePayload } from "../rag/types.js";
 import { redisClient } from "../../config/redis.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
+import { recordCache } from "../metrics/metrics.js";
 
 /**
  * Phase 2 — Intelligent Prompt Cache (24h).
  * Bump CACHE_VERSION ketika format payload atau komposisi cache key berubah.
  */
-export const CACHE_VERSION = 3;
+export const CACHE_VERSION = 5;
 const KEY_PREFIX = "prompt_cache";
 
 export interface CacheKeyInput {
@@ -77,6 +78,7 @@ export async function getCachedTurn(key: string): Promise<CachedTurn | null> {
   try {
     const raw = await redisClient.get(key);
     if (!raw) {
+      recordCache("miss");
       logger.debug({ key }, "prompt cache miss");
       return null;
     }
@@ -86,12 +88,15 @@ export async function getCachedTurn(key: string): Promise<CachedTurn | null> {
       typeof parsed !== "object" ||
       !Array.isArray(parsed.blocks)
     ) {
+      recordCache("invalid");
       logger.warn({ key }, "prompt cache entry invalid; ignoring");
       return null;
     }
+    recordCache("hit");
     logger.info({ key }, "prompt cache hit");
     return parsed;
   } catch (err) {
+    recordCache("error");
     logger.warn({ err, key }, "prompt cache get failed");
     return null;
   }
@@ -106,15 +111,18 @@ export async function setCachedTurn(
     const raw = JSON.stringify(turn);
     const bytes = Buffer.byteLength(raw, "utf8");
     if (bytes > env.PROMPT_CACHE_MAX_BYTES) {
+      recordCache("skip_large");
       logger.info({ key, bytes }, "prompt cache skip: payload too large");
       return;
     }
     await redisClient.set(key, raw, "EX", env.PROMPT_CACHE_TTL_SECONDS);
+    recordCache("store");
     logger.info(
       { key, bytes, ttl: env.PROMPT_CACHE_TTL_SECONDS },
       "prompt cache stored",
     );
   } catch (err) {
+    recordCache("error");
     logger.warn({ err, key }, "prompt cache set failed");
   }
 }

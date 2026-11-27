@@ -85,24 +85,26 @@ async function generateSummaryLine(
  * `updateOne` sendiri gagal, catch di bawah men-set `failed` (best-effort).
  * Ini mencegah file stuck di `indexing` selamanya.
  */
-async function runEmbeddingForFile(
+export async function runEmbeddingForFile(
   fileId: Types.ObjectId,
   chunks: Array<{ _id: Types.ObjectId; text: string }>,
+  opts?: { attempts?: number; maxAttempts?: number },
 ): Promise<void> {
+  const attempts = opts?.attempts ?? 1;
+  const maxAttempts = opts?.maxAttempts ?? 1;
   try {
     await FileDocModel.updateOne(
       { _id: fileId },
       { $set: { indexStatus: "indexing" } },
     );
     const result = await embedAndStoreChunks(chunks);
-    // Aborted dengan 0 embedded → biarkan "pending" agar di-resume startup
-    // berikutnya. Aborted dengan partial → "ready" (sebagian embedded,
-    // sisanya text-fallback). Gagal non-abort + 0 embedded → "failed".
     const finalStatus: FileIndexStatus =
       result.aborted && result.embedded === 0
         ? "pending"
         : result.embedded === 0
-          ? "failed"
+          ? attempts < maxAttempts
+            ? "pending"
+            : "failed"
           : "ready";
     await FileDocModel.updateOne(
       { _id: fileId },
@@ -111,28 +113,35 @@ async function runEmbeddingForFile(
   } catch (err) {
     if (err instanceof EmbeddingError && err.aborted) {
       logger.info(
-        { fileId: fileId.toString() },
-        "runEmbeddingForFile aborted; leaving indexStatus indexing for resume",
+        { fileId: fileId.toString(), attempts, maxAttempts },
+        "runEmbeddingForFile aborted",
       );
+      if (maxAttempts > 1) {
+        await FileDocModel.updateOne(
+          { _id: fileId },
+          { $set: { indexStatus: "pending" } },
+        ).catch(() => {});
+      }
       return;
     }
+    const retry = attempts < maxAttempts;
     logger.warn(
-      { err, fileId: fileId.toString() },
-      "runEmbeddingForFile failed; marking as failed",
+      { err, fileId: fileId.toString(), attempts, maxAttempts, retry },
+      "runEmbeddingForFile failed",
     );
     await FileDocModel.updateOne(
       { _id: fileId },
-      { $set: { indexStatus: "failed" } },
+      { $set: { indexStatus: retry ? "pending" : "failed" } },
     ).catch(() => {
-      // Kalau update status pun gagal (mis. file sudah dihapus), tidak
-      // ada yang bisa dilakukan. Resume berikutnya akan sweep.
+      // ignore
     });
   }
 }
 
-async function processOne(fileId: string): Promise<void> {
-  await sem.acquire();
-  try {
+export async function runIngestBody(
+  fileId: string,
+  embedInline = true,
+): Promise<void> {
     const doc = await FileDocModel.findById(fileId);
     if (!doc || doc.status === "ready" || doc.status === "failed") return;
     if (doc.status !== "processing") return;
@@ -242,7 +251,7 @@ async function processOne(fileId: string): Promise<void> {
       await doc.save();
       logger.info({ fileId, kind: ex.kind, chars: text.length }, "ingested");
 
-      if (insertedChunks.length > 0 && env.EMBEDDING_ENABLED) {
+      if (embedInline && insertedChunks.length > 0 && env.EMBEDDING_ENABLED) {
         const embedPromise = runEmbeddingForFile(
           doc._id,
           insertedChunks,
@@ -260,13 +269,36 @@ async function processOne(fileId: string): Promise<void> {
         // FileDoc mungkin sudah dihapus; abaikan.
       }
     }
+}
+
+async function processOne(fileId: string): Promise<void> {
+  await sem.acquire();
+  try {
+    await runIngestBody(fileId, true);
   } finally {
     sem.release();
   }
 }
 
+const runningIngestions = new Set<string>();
+
 export function enqueueIngestion(fileId: string): void {
-  const p = processOne(fileId).finally(() => inflight.delete(p));
+  if (env.WORKER_ENABLED) {
+    return;
+  }
+  // Dedupe by fileId so a completeUpload retry while ingestion is still
+  // running does not spawn a second concurrent runIngestBody — that would
+  // race on ChunkModel.deleteMany/insertMany and double-enqueue ingestion
+  // work. The finally below clears the entry whether processOne resolved or
+  // rejected, so a crash still allows the next retry to take over.
+  if (runningIngestions.has(fileId)) {
+    return;
+  }
+  runningIngestions.add(fileId);
+  const p = processOne(fileId).finally(() => {
+    runningIngestions.delete(fileId);
+    inflight.delete(p);
+  });
   inflight.add(p);
 }
 
@@ -280,6 +312,7 @@ export function enqueueIngestion(fileId: string): void {
  */
 export async function resumePendingEmbeddings(): Promise<void> {
   if (!env.EMBEDDING_ENABLED) return;
+  if (env.WORKER_ENABLED) return;
   try {
     const candidates = await FileDocModel.find({
       status: "ready",

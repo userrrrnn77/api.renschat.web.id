@@ -3,6 +3,11 @@ import type { Types } from "mongoose";
 import type { Block } from "../blocks/schemas.js";
 import type { GenerationInput } from "../generation/plan.js";
 import type { ChatMessage, Usage } from "../llm/nvidiaClient.js";
+import type {
+  DeepResearchClaim,
+  DeepResearchReport,
+  DeepResearchSource,
+} from "./deepResearch.js";
 
 export type Phase =
   | "IDLE"
@@ -27,6 +32,11 @@ export interface OrchestratorHooks {
     systemMessages: ChatMessage[];
     sources: unknown[];
   } | null>;
+  /** Phase 14: explicit deep-research pass. Off unless the turn opts in. */
+  deepResearch?: {
+    sources: DeepResearchSource[];
+    claims?: DeepResearchClaim[];
+  };
 }
 
 export interface RunTurnInput {
@@ -43,6 +53,10 @@ export interface RunTurnInput {
   sseSend: SseSend;
   signal: AbortSignal;
   hooks?: OrchestratorHooks;
+  /** Korelasi request → turn → tool (berasal dari X-Request-Id). */
+  traceId?: string;
+  /** Phase 14: explicit deep-research mode toggle. Default off. */
+  deepResearch?: boolean;
 }
 
 export interface RunTurnResult {
@@ -57,4 +71,6 @@ export interface RunTurnResult {
     question: string;
     answer: string[];
   };
+  /** Phase 14: report produced when deep-research mode is enabled. */
+  deepResearch?: DeepResearchReport;
 }

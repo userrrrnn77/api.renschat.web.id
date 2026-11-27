@@ -1,4 +1,4 @@
-export type FileAction = "create_file" | "present_files" | "generate_pdf";
+export type FileAction = "create_file" | "present_files" | "generate_pdf" | "place_image_in_pdf";
 
 function readInstruction(rawText: string): string {
   // Format dari encoder paste/reply RensChat. Hanya baca instruksi user,

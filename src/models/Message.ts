@@ -50,6 +50,8 @@ export interface IMessage {
   truncated?: boolean;
   errorCode?: string;
   tokenEstimate: number;
+  /** Phase 5 — versi estimator token. Undefined untuk row lama. */
+  tokenEstimateVersion?: string;
   summarized: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -68,6 +70,8 @@ export interface IMessage {
   status: MessageStatus;
   usage?: ILlmUsage;
   tokenEstimate: number;
+  /** Phase 5 — versi estimator token. Undefined untuk row lama. */
+  tokenEstimateVersion?: string;
   summarized: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -140,6 +144,7 @@ const messageSchema = new Schema<IMessage>(
     truncated: Boolean,
     errorCode: String,
     tokenEstimate: { type: Number, default: 0 },
+    tokenEstimateVersion: { type: String, default: undefined },
     summarized: { type: Boolean, default: false },
   },
   { timestamps: true },
@@ -147,6 +152,8 @@ const messageSchema = new Schema<IMessage>(
 
 messageSchema.index({ sessionId: 1, createdAt: 1 });
 messageSchema.index({ attachmentIds: 1 });
+// Phase 1: paginasi history stabil (createdAt + _id) untuk sesi panjang.
+messageSchema.index({ sessionId: 1, summarized: 1, createdAt: -1, _id: -1 });
 
 const MAX_TOOL_RESULT_CHARS = 8192;
 

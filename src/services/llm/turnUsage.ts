@@ -1,13 +1,30 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { LlmProvider } from "./provider.js";
+import type { LlmProvider, NormalizedChunk } from "./provider.js";
+import { recordLlmCall } from "../metrics/metrics.js";
+import { currentTrace } from "../metrics/trace.js";
 import type { Usage } from "./nvidiaClient.js";
 
 type Call = {
   provider: string;
   model: string;
-  usage?: Usage;
+  usage?: Usage | undefined;
   elapsedMs: number;
+  phase?: string;
+  outcome?: "ok" | "error" | "aborted";
+  estPromptTokens?: number;
+  estCompletionTokens?: number;
 };
+
+const CHARS_PER_TOKEN = 4;
+
+function chunkChars(chunk: NormalizedChunk): number {
+  let n = (chunk.content?.length ?? 0) + (chunk.thinking?.length ?? 0);
+  for (const tc of chunk.toolCalls ?? []) {
+    n +=
+      (tc.function?.name?.length ?? 0) + (tc.function?.arguments?.length ?? 0);
+  }
+  return n;
+}
 const calls = new AsyncLocalStorage<Call[]>();
 export const recordTurn = <T>(ledger: Call[], run: () => T) =>
   calls.run(ledger, run);
@@ -22,19 +39,56 @@ export function metered(provider: LlmProvider): LlmProvider {
     name: provider.name,
     async *streamCompletion(input) {
       const start = performance.now();
+      const phase = currentTrace()?.phase ?? "none";
+      const promptChars = input.messages.reduce(
+        (n, m) =>
+          n +
+          (typeof m.content === "string"
+            ? m.content.length
+            : m.content.reduce(
+                (k, part) => k + (part.type === "text" ? part.text.length : 0),
+                0,
+              )),
+        0,
+      );
       let usage: Usage | undefined;
+      let outcome: "ok" | "error" | "aborted" = "ok";
+      let outputChars = 0;
       try {
         for await (const chunk of provider.streamCompletion(input)) {
           if (chunk.usage) usage = { ...usage, ...chunk.usage };
+          outputChars += chunkChars(chunk);
           yield chunk;
         }
+      } catch (err) {
+        outcome = input.signal.aborted ? "aborted" : "error";
+        throw err;
       } finally {
-        entries.push({
+        if (outcome === "ok" && input.signal.aborted) outcome = "aborted";
+        const entry: Call = {
           provider: provider.name,
           model: input.model,
           elapsedMs: Math.round(performance.now() - start),
           usage,
-        });
+          phase,
+          outcome,
+          estPromptTokens: Math.ceil(promptChars / CHARS_PER_TOKEN),
+          estCompletionTokens: Math.ceil(outputChars / CHARS_PER_TOKEN),
+        };
+        entries.push(entry);
+        try {
+          recordLlmCall({
+            model: entry.model,
+            phase,
+            outcome,
+            elapsedMs: entry.elapsedMs,
+            usage,
+            estPromptTokens: entry.estPromptTokens ?? 0,
+            estCompletionTokens: entry.estCompletionTokens ?? 0,
+          });
+        } catch {
+          // metrics must never break a turn
+        }
       }
     },
   };
@@ -52,7 +106,8 @@ export function usageSummary(
   let tokens = 0,
     unreported = 0,
     cost = 0,
-    unpriced = 0;
+    unpriced = 0,
+    estimated = 0;
   for (const entry of entries) {
     const usage = entry.usage;
     const input = usage?.prompt_tokens,
@@ -60,8 +115,11 @@ export function usageSummary(
     const total =
       usage?.total_tokens ??
       (input != null && output != null ? input + output : undefined);
-    if (total == null) unreported++;
-    else tokens += total;
+    if (total == null) {
+      unreported++;
+      estimated +=
+        (entry.estPromptTokens ?? 0) + (entry.estCompletionTokens ?? 0);
+    } else tokens += total;
     const rate = rates[entry.provider + "/" + entry.model];
     if (
       input == null ||
@@ -75,10 +133,18 @@ export function usageSummary(
       unpriced++;
     else cost += (input * rate.input + output * rate.output) / 1000000;
   }
+  // Phase 5: label sumber token untuk turn ini.
+  // `reported` = seluruh model call menyertakan usage → angka pasti dari
+  // provider. `estimated` = minimal satu call tanpa usage → angka partial
+  // dan konsumen tidak boleh memperlakukannya sebagai total pasti.
+  const tokenSource: "reported" | "estimated" =
+    entries.length > 0 && unreported === 0 ? "reported" : "estimated";
   return {
     modelCalls: entries.length,
     reportedTokens: tokens,
+    estimatedTokens: estimated, // udah
     unreportedCalls: unreported,
+    tokenSource,
     estimatedUsd: unpriced ? null : cost,
     unpricedCalls: unpriced,
     models: [...new Set(entries.map((e) => e.provider + "/" + e.model))],

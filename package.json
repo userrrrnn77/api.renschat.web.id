@@ -6,14 +6,32 @@
   "scripts": {
     "dev": "bun --watch --env-file=.env server.ts",
     "start": "bun --env-file=.env server.ts",
+    "start:worker": "bun --env-file=.env worker.ts",
+    "worker": "bun --env-file=.env worker.ts",
+    "worker:dev": "bun --watch --env-file=.env worker.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "test:unit": "bun test tests/unit",
+    "test:metrics": "bun test tests/unit/metrics",
+    "obs:up": "docker compose -f ops/observability/docker-compose.yml up -d",
+    "obs:down": "docker compose -f ops/observability/docker-compose.yml down",
+    "eval": "bun test tests/eval",
+    "eval:baseline": "bun run scripts/evalBaseline.ts",
+    "eval:sabotage": "bun run scripts/evalSabotage.ts",
     "probe": "bun --env-file=.env scripts/probe.ts",
     "check-models": "bun --env-file=.env scripts/checkModels.ts",
     "fence-demo": "bun --env-file=.env scripts/fence-demo.ts",
     "seed-long": "bun --env-file=.env scripts/seedLongSession.ts",
-    "record-sse": "bun --env-file=.env scripts/recordSse.ts"
+    "record-sse": "bun --env-file=.env scripts/recordSse.ts",
+    "test:phase1-history": "bun test scripts/__tests__/phase1History.test.ts",
+    "probe:embedding": "bun run scripts/embeddingProbe.ts",
+    "backfill:embedding": "bun run scripts/embeddingBackfill.ts",
+    "check:i18n": "bun run scripts/checkI18n.ts",
+    "bench:tokens": "bun run scripts/tokenEstimateBenchmark.ts",
+    "test:phase5-tokens": "bun test scripts/__tests__/phase5TokenEstimate.test.ts scripts/__tests__/phase5TurnUsageLedger.test.ts",
+    "test:phase2-turn-slots": "bun test scripts/__tests__/phase2TurnSlots.test.ts",
+    "test:phase13-memory": "bun test tests/unit/phase13",
+    "test:phase12-worker": "bun test tests/unit/worker"
   },
   "devDependencies": {
     "@types/bun": "latest",
@@ -45,6 +63,7 @@
     "mongoose": "^9.12.1",
     "officeparser": "^8.7.1",
     "papaparse": "^5.7.0",
+    "pdf-lib": "^1.17.1",
     "pino": "^10.4.0",
     "pino-http": "^11.0.0",
     "playwright": "^1.65.0",
@@ -54,6 +73,7 @@
     "turndown": "^7.2.5",
     "unpdf": "^2.1.0",
     "xlsx": "https://cdn.sheetjs.com/xlsx-latest/xlsx-latest.tgz",
+    "xml-js": "^1.6.11",
     "zod": "^4.6.7"
   }
 }

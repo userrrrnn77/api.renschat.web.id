@@ -7,12 +7,18 @@ import { env, SUMMARY_MODEL } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { SessionModel } from "../../models/Session.js";
 import { MessageModel } from "../../models/Message.js";
+import { SummaryJobModel } from "../../models/SummaryJob.js";
 import { blocksToText, estimateTokens } from "./contextBuilder.js";
 
 const MAX_MSG_CHARS = 2000;
 const MAX_BATCH_TOKENS = 8000;
 const SUMMARIZE_TIMEOUT_MS = 180_000;
 const SUMMARY_MAX_OUTPUT_TOKENS = 8000;
+// Phase 1 — batas baca per run. Sesi 5.000 pesan diproses bertahap
+// lewat checkpoint `summaryUpToMessageId`; setiap run hanya memuat
+// sepotong pesan tertua yang belum diringkas.
+const MAX_SUMMARY_ROWS = 500;
+const SUMMARY_COUNT_TRIGGER = 100;
 const lock = new Set<string>();
 
 interface SummaryItem {
@@ -23,6 +29,29 @@ interface SummaryItem {
 }
 
 export async function maybeSummarize(sessionId: Types.ObjectId): Promise<void> {
+  if (env.WORKER_ENABLED) {
+    try {
+      await SummaryJobModel.updateOne(
+        { sessionId, status: { $in: ["queued", "running"] } },
+        {
+          $setOnInsert: {
+            sessionId,
+            status: "queued",
+            attempts: 0,
+            maxAttempts: env.WORKER_MAX_ATTEMPTS,
+            queuedAt: new Date(),
+          },
+        },
+        { upsert: true },
+      );
+    } catch (err) {
+      logger.debug(
+        { err, sessionId: sessionId.toString() },
+        "summarize: enqueue ignored (duplicate)",
+      );
+    }
+    return;
+  }
   const key = sessionId.toString();
   if (lock.has(key)) {
     logger.debug({ sessionId: key }, "summarize: skipped (locked)");
@@ -36,6 +65,12 @@ export async function maybeSummarize(sessionId: Types.ObjectId): Promise<void> {
   } finally {
     lock.delete(key);
   }
+}
+
+export async function runSummaryForSession(
+  sessionId: Types.ObjectId,
+): Promise<void> {
+  await doSummarize(sessionId);
 }
 
 async function callFastSummary(
@@ -122,13 +157,59 @@ async function doSummarize(sessionId: Types.ObjectId): Promise<void> {
     return;
   }
 
+  // Fast aggregate dulu: total row + total token tersimpan. Menghindari
+  // memuat ribuan pesan hanya untuk memutuskan "di bawah budget".
+  const stats = await MessageModel.aggregate<{
+    _id: null;
+    count: number;
+    tokens: number;
+  }>([
+    {
+      $match: {
+        sessionId,
+        summarized: { $ne: true },
+        role: { $in: ["user", "assistant"] },
+        status: { $in: ["done", "aborted"] },
+      },
+    },
+    {
+      $group: {
+        _id: null,
+        count: { $sum: 1 },
+        tokens: { $sum: { $ifNull: ["$tokenEstimate", 0] } },
+      },
+    },
+  ]);
+
+  const totalCount = stats[0]?.count ?? 0;
+  const storedTokens = stats[0]?.tokens ?? 0;
+
+  if (totalCount === 0) {
+    logger.debug({ sessionId: sid }, "summarize: no unsummarized messages");
+    return;
+  }
+
+  const overBudget =
+    storedTokens > env.HISTORY_TOKEN_BUDGET ||
+    totalCount > SUMMARY_COUNT_TRIGGER;
+  if (!overBudget) {
+    logger.debug(
+      { sessionId: sid, totalCount, storedTokens },
+      "summarize: under budget, skip",
+    );
+    return;
+  }
+
+  // Bounded load: pesan tertua yang belum diringkas.
   const messages = await MessageModel.find({
     sessionId,
     summarized: { $ne: true },
     role: { $in: ["user", "assistant"] },
     status: { $in: ["done", "aborted"] },
   })
-    .sort({ createdAt: 1 })
+    .sort({ createdAt: 1, _id: 1 })
+    .limit(MAX_SUMMARY_ROWS)
+    .select({ _id: 1, role: 1, blocks: 1, tokenEstimate: 1 })
     .lean();
 
   if (messages.length === 0) {
@@ -141,7 +222,10 @@ async function doSummarize(sessionId: Types.ObjectId): Promise<void> {
   for (const m of messages) {
     if (m.role !== "user" && m.role !== "assistant") continue;
     const text = blocksToText(m.blocks);
-    const t = estimateTokens(text);
+    const t =
+      typeof m.tokenEstimate === "number" && m.tokenEstimate > 0
+        ? m.tokenEstimate
+        : estimateTokens(text);
     total += t;
     items.push({ id: m._id, role: m.role, text, t });
   }
@@ -151,23 +235,26 @@ async function doSummarize(sessionId: Types.ObjectId): Promise<void> {
       sessionId: sid,
       messageCount: items.length,
       totalTokens: total,
+      loadedRows: messages.length,
+      maxRows: MAX_SUMMARY_ROWS,
       budget: env.HISTORY_TOKEN_BUDGET,
     },
     "summarize: token scan",
   );
 
-  if (total <= env.HISTORY_TOKEN_BUDGET) {
-    logger.debug({ sessionId: sid }, "summarize: under budget, skip");
-    return;
-  }
-
   const target = env.HISTORY_TOKEN_BUDGET * 0.5;
   let remaining = total;
   let cutIdx = -1;
-  for (let i = 0; i < items.length; i++) {
-    if (remaining <= target) break;
-    remaining -= items[i].t;
-    cutIdx = i;
+  if (total > target) {
+    for (let i = 0; i < items.length; i++) {
+      if (remaining <= target) break;
+      remaining -= items[i].t;
+      cutIdx = i;
+    }
+  } else if (messages.length >= MAX_SUMMARY_ROWS) {
+    // Batch bounded penuh tapi di bawah budget sendiri. Proses penuh
+    // agar total unsummarized menurun bertahap, bukan berhenti.
+    cutIdx = items.length - 1;
   }
   while (cutIdx >= 0 && items[cutIdx].role !== "assistant") cutIdx--;
   if (cutIdx < 0) {

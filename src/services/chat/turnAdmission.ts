@@ -5,6 +5,7 @@ import { Types } from "mongoose";
 import { TurnReceiptModel } from "../../models/TurnReceipt.js";
 import { AppError } from "../../middleware/error.js";
 import type { GenerationInput } from "../generation/plan.js";
+import { reserveTurnSlot, type TurnSlotHandle } from "./turnSlots.js";
 
 interface TurnInput {
   text: string;
@@ -36,7 +37,12 @@ export async function admitTurn(
     fingerprint: string;
     assistantId: Types.ObjectId;
     userMessageId: Types.ObjectId;
-  }) {
+  }): {
+    fresh: false;
+    assistantId: Types.ObjectId;
+    userMessageId: Types.ObjectId;
+    slot?: TurnSlotHandle;
+  } {
     if (record.fingerprint !== fingerprint) {
       throw new AppError(
         "REQUEST_ID_CONFLICT",
@@ -44,6 +50,7 @@ export async function admitTurn(
         "Request ID already used with different input",
       );
     }
+    // Replay memakai slot lama — tidak mengambil slot eksekusi baru.
     return {
       fresh: false,
       assistantId: record.assistantId,
@@ -55,6 +62,11 @@ export async function admitTurn(
   if (existing) return replay(existing);
 
   await validate();
+
+  // Reservasi slot SEBELUM receipt dibuat. Jika ditolak (429), request
+  // gagal sebelum SSE dimulai dan sebelum idempotency receipt terpasang.
+  const slot = await reserveTurnSlot(userId, key);
+
   const assistantId = new Types.ObjectId();
   const userMessageId = new Types.ObjectId();
   try {
@@ -72,8 +84,9 @@ export async function admitTurn(
           }
         : {}),
     });
-    return { fresh: true, assistantId, userMessageId };
+    return { fresh: true, assistantId, userMessageId, slot };
   } catch (err) {
+    await slot.release().catch(() => {});
     if (
       !err ||
       typeof err !== "object" ||
@@ -85,4 +98,17 @@ export async function admitTurn(
     if (!winner) throw err;
     return replay(winner);
   }
+}
+
+/**
+ * Lepas slot untuk admission yang diperoleh dari `admitTurn` fresh.
+ * Replay (fresh: false) tidak memiliki slot — aman dipanggil tanpa
+ * memeriksa hasil.
+ */
+export async function releaseAdmittedSlot(
+  admission: { fresh: boolean; slot?: TurnSlotHandle | undefined } | undefined,
+): Promise<void> {
+  if (!admission || !admission.fresh) return;
+  if (!admission.slot) return;
+  await admission.slot.release().catch(() => {});
 }

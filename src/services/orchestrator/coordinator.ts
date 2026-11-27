@@ -1,10 +1,10 @@
 // src/services/orchestrator/coordinator.ts
 
-import { Types } from "mongoose";
+import { Types, QueryFilter } from "mongoose";
 import { SessionModel } from "../../models/Session.js";
-import { MessageModel } from "../../models/Message.js";
+import { MessageModel, type IMessage } from "../../models/Message.js";
 import { UserModel } from "../../models/User.js";
-import { FileDocModel } from "../../models/FileDoc.js";
+import { FileDocModel, type IFileDoc } from "../../models/FileDoc.js";
 import { AppError } from "../../middleware/error.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
@@ -12,6 +12,7 @@ import {
   buildContext,
   blocksToText,
   estimateTokens,
+  TOKEN_ESTIMATOR_VERSION,
 } from "../chat/contextBuilder.js";
 import { generateTitle } from "../chat/titler.js";
 import { buildToolDefinitions, getTool, listTools } from "../tools/index.js";
@@ -32,6 +33,21 @@ import type { Phase, RunTurnInput, RunTurnResult } from "./types.js";
 import type { Block } from "../blocks/schemas.js";
 import type { Usage, ChatMessage } from "../llm/nvidiaClient.js";
 import { ledger, recordTurn, usageSummary } from "../llm/turnUsage.js";
+import { randomUUID } from "node:crypto";
+import {
+  currentTrace,
+  setTracePhase,
+  withTrace,
+} from "../metrics/trace.js";
+import { createToolTracker, logTurnStart } from "../metrics/turnTrace.js";
+import {
+  observePhase,
+  recordCostEstimate,
+  recordTurnOutcome,
+  turnFinished,
+  turnStarted,
+} from "../metrics/metrics.js";
+import { saveTurnUsage } from "../metrics/turnUsageLedger.js";
 import { selectNotes } from "../chat/userMemory.js";
 import { reviewDocuments } from "./documentReview.js";
 import { comparisonPlan, compactEvidence } from "./comparison.js";
@@ -48,6 +64,11 @@ import {
   fingerprintString,
 } from "../cache/promptCache.js";
 import {
+  isSemanticEligible,
+  lookupSemantic,
+  storeSemantic,
+} from "../cache/semanticCache.js";
+import {
   computeStyleProfileUpdate,
   type PersistedStyleProfile,
 } from "../chat/styleProfile.js";
@@ -58,6 +79,10 @@ import {
 import { requestedFiles } from "../chat/filePlan.js";
 import { detectFileAction, detectTerminalIntent } from "../chat/fileIntent.js";
 import { listCommandNames } from "../tools/terminal/registry.js";
+import {
+  buildIdentityAnswer,
+  detectDirectIdentityQuestion,
+} from "../chat/identity.js";
 
 const LEGAL: Record<Phase, Phase[]> = {
   IDLE: ["CLARIFYING", "RETRIEVING", "GENERATING", "DONE", "ABORTED", "ERROR"],
@@ -73,11 +98,19 @@ function makeTransition(
   sseSend: (event: string, data: unknown) => void,
 ): (next: Phase) => void {
   let current: Phase = "IDLE";
+  let since = performance.now();
   return (next: Phase): void => {
     if (current === next) return;
     if (!LEGAL[current].includes(next)) {
       throw new Error(`Illegal phase transition: ${current} → ${next}`);
     }
+    const nowMs = performance.now();
+    observePhase(
+      current === "IDLE" ? "setup" : current.toLowerCase(),
+      (nowMs - since) / 1000,
+    );
+    since = nowMs;
+    setTracePhase(next.toLowerCase());
     current = next;
     if (
       next === "CLARIFYING" ||
@@ -90,6 +123,222 @@ function makeTransition(
 }
 
 const ATTACHMENT_WAIT_MS = 90_000;
+
+// Phase 1 — batas baca history & manifest.
+// Paginasi menggunakan urutan stabil `{ createdAt: -1, _id: -1 }` (cursor
+// ObjectId) sehingga timestamp kembar tidak menggoyahkan urutan. Bila
+// akumulasi token ≥ HISTORY_TOKEN_BUDGET atau jumlah row ≥ HISTORY_READ_LIMIT,
+// loading berhenti. Result di-reverse sebelum dipakai agar kronologis.
+const HISTORY_BATCH_SIZE = 200;
+const HISTORY_READ_LIMIT = 1_500;
+const FILE_READ_LIMIT = 200;
+
+// `IMessage` tidak mendeklarasikan `_id` (ditambahkan oleh HydratedDocument
+// / lean result Mongoose). Ambil field deklaratif lewat `Pick`, lalu
+// tambahkan `_id` eksplisit agar `tail._id` bertipe `Types.ObjectId`.
+type BoundedHistoryRow = Pick<
+  IMessage,
+  | "role"
+  | "blocks"
+  | "attachmentIds"
+  | "status"
+  | "llm"
+  | "createdAt"
+  | "tokenEstimate"
+> & { _id: Types.ObjectId };
+
+type BoundedFileRow = IFileDoc & { _id: Types.ObjectId };
+
+async function loadBoundedHistory(opts: {
+  sessionId: Types.ObjectId;
+  excludeMessageId: Types.ObjectId;
+  tokenBudget: number;
+  signal?: AbortSignal;
+}): Promise<BoundedHistoryRow[]> {
+  const { sessionId, excludeMessageId, tokenBudget, signal } = opts;
+  const collected: BoundedHistoryRow[] = [];
+  let tokens = 0;
+  let readRows = 0;
+  let cursorCreatedAt: Date | null = null;
+  let cursorId: Types.ObjectId | null = null;
+
+  while (readRows < HISTORY_READ_LIMIT) {
+    if (signal?.aborted) break;
+    const filter: QueryFilter<IMessage> = {
+      sessionId,
+      summarized: { $ne: true },
+      _id: { $ne: excludeMessageId },
+      ...(cursorCreatedAt && cursorId
+        ? {
+            $or: [
+              { createdAt: { $lt: cursorCreatedAt } },
+              { createdAt: cursorCreatedAt, _id: { $lt: cursorId } },
+            ],
+          }
+        : {}),
+    };
+    const batch = (await MessageModel.find(filter)
+      .select({
+        _id: 1,
+        role: 1,
+        blocks: 1,
+        attachmentIds: 1,
+        status: 1,
+        llm: 1,
+        createdAt: 1,
+        tokenEstimate: 1,
+      })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(HISTORY_BATCH_SIZE)
+      .lean()) as unknown as BoundedHistoryRow[];
+    if (batch.length === 0) break;
+
+    for (const m of batch) {
+      if (readRows >= HISTORY_READ_LIMIT) break;
+      collected.push(m);
+      const est =
+        typeof m.tokenEstimate === "number" && m.tokenEstimate > 0
+          ? m.tokenEstimate
+          : estimateTokens(blocksToText(m.blocks));
+      tokens += est;
+      readRows += 1;
+      if (tokens >= tokenBudget) break;
+    }
+    if (tokens >= tokenBudget || readRows >= HISTORY_READ_LIMIT) break;
+
+    const tail = batch[batch.length - 1];
+    cursorCreatedAt = tail.createdAt;
+    cursorId = tail._id; 
+  }
+
+  logger.debug(
+    {
+      sessionId: sessionId.toString(),
+      readRows,
+      tokens,
+      readLimit: HISTORY_READ_LIMIT,
+      budget: tokenBudget,
+    },
+    "bounded history load",
+  );
+
+  collected.reverse();
+  return collected;
+}
+
+async function loadBoundedFiles(opts: {
+  sessionId: Types.ObjectId;
+  mustInclude: string[];
+  signal?: AbortSignal;
+}): Promise<BoundedFileRow[]> {
+  const { sessionId, mustInclude, signal } = opts;
+  if (signal?.aborted) return [];
+
+  const baseFilter: QueryFilter<IFileDoc> = {
+    sessionId,
+    status: { $in: ["ready", "processing"] },
+    expired: { $ne: true },
+  };
+
+  const mustIds = mustInclude
+    .filter((id) => Types.ObjectId.isValid(id))
+    .map((id) => new Types.ObjectId(id));
+
+  const forced =
+    mustIds.length > 0
+      ? ((await FileDocModel.find({
+          ...baseFilter,
+          _id: { $in: mustIds },
+        }).lean()) as unknown as BoundedFileRow[])
+      : [];
+
+  const forcedIdSet = new Set(forced.map((f) => String(f._id)));
+  const remaining = Math.max(0, FILE_READ_LIMIT - forced.length);
+
+  const rest =
+    remaining > 0
+      ? ((await FileDocModel.find({
+          ...baseFilter,
+          ...(forcedIdSet.size > 0
+            ? {
+                _id: {
+                  $nin: [...forcedIdSet].map((id) => new Types.ObjectId(id)),
+                },
+              }
+            : {}),
+        })
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(remaining)
+          .lean()) as unknown as BoundedFileRow[])
+      : [];
+
+  const all = [...forced, ...rest];
+  all.sort((a, b) => {
+    const t = a.createdAt.getTime() - b.createdAt.getTime();
+    return t !== 0 ? t : String(a._id).localeCompare(String(b._id));
+  });
+
+  logger.debug(
+    {
+      sessionId: sessionId.toString(),
+      forced: forced.length,
+      rest: rest.length,
+      total: all.length,
+      limit: FILE_READ_LIMIT,
+    },
+    "bounded file manifest load",
+  );
+
+  return all;
+}
+
+function collectReferenceAttachmentIds(
+  history: BoundedHistoryRow[],
+  currentInstruction: string,
+): string[] {
+  const trimmed = currentInstruction.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 48) return [];
+  const normalized = trimmed.replace(/[?!.,]+$/g, "").replace(/\s+/g, " ");
+  if (!normalized) return [];
+
+  const exact = new Set([
+    "ha",
+    "hah",
+    "apa",
+    "maksudnya",
+    "itu",
+    "yang tadi",
+    "lanjut",
+    "terus",
+    "kok",
+    "gimana",
+    "kenapa",
+    "eh",
+    "jadi",
+    "maksud lo",
+    "maksud kamu",
+    "yang mana",
+  ]);
+  const shortFollowUp =
+    exact.has(normalized) ||
+    (normalized.length <= 16 &&
+      /^(ha+|hah+|apa|itu|lanjut|terus|kok|gimana|kenapa|eh|jadi)\b/.test(
+        normalized,
+      ));
+  if (!shortFollowUp) return [];
+
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i];
+    if (m.role !== "user") continue;
+    const ids = Array.isArray(m.attachmentIds)
+      ? (m.attachmentIds as unknown[])
+          .map((id) => String(id))
+          .filter((id) => /^[a-f0-9]{24}$/i.test(id))
+      : [];
+    if (ids.length > 0) return [...new Set(ids)];
+  }
+  return [];
+}
 
 async function saveAssistantMessage(
   messageId: Types.ObjectId,
@@ -122,6 +371,7 @@ async function saveAssistantMessage(
       ? { llm: { toolCalls: extras.toolCalls } }
       : {}),
     tokenEstimate: estimateTokens(text),
+    tokenEstimateVersion: TOKEN_ESTIMATOR_VERSION,
   });
   await SessionModel.updateOne(
     { _id: sessionId },
@@ -138,12 +388,25 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
   let model: string | undefined;
   let usage: Usage | undefined;
   const calls = ledger();
+  const trace = {
+    traceId: input.traceId ?? randomUUID(),
+    runId: String(input.messageId),
+    sessionId: String(input.sessionId),
+    phase: "setup",
+  };
+  turnStarted();
+  logTurnStart(
+    { traceId: trace.traceId, runId: trace.runId },
+    { sessionId: trace.sessionId },
+  );
   try {
     const result = await recordTurn(calls, () =>
-      executeTurn(input, (selected, cacheHit) => {
-        model = cacheHit ? undefined : selected;
-        cached = cacheHit;
-      }),
+      withTrace(trace, () =>
+        executeTurn(input, (selected, cacheHit) => {
+          model = cacheHit ? undefined : selected;
+          cached = cacheHit;
+        }),
+      ),
     );
     status = result.status;
     partial = result.truncated === true;
@@ -155,9 +418,37 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
     errorCode = error instanceof AppError ? error.code : "INTERNAL";
     throw error;
   } finally {
+    const finalDurationMs = Math.round(performance.now() - startedAt);
+    const finalSummary = usageSummary(calls);
+    turnFinished();
+    recordTurnOutcome({
+      status,
+      cached,
+      partial,
+      errorCode,
+      durationMs: finalDurationMs,
+    });
+    recordCostEstimate(finalSummary.estimatedUsd);
+    void saveTurnUsage(
+      {
+        userId: input.userId,
+        sessionId: input.sessionId,
+        runId: input.messageId,
+        status,
+        cached,
+        errorCode,
+      },
+      finalSummary,
+    ).catch((err: unknown) => {
+      logger.warn(
+        { err, traceId: trace.traceId, runId: trace.runId },
+        "turn usage ledger write failed",
+      );
+    });
     logger.info(
       {
         metric: "turn.outcome.v1",
+        traceId: trace.traceId,
         runId: String(input.messageId),
         status,
         durationMs: Math.round(performance.now() - startedAt),
@@ -192,16 +483,78 @@ async function executeTurn(
 
   const transition = makeTransition(sseSend);
   const emitter = new BlockEmitter(sseSend);
+  const tools = createToolTracker({
+    traceId: currentTrace()?.traceId ?? "none",
+    runId: String(messageId),
+  });
 
   // ── Phase 9: pra-klasifikasi prompt (regex murni, sinkron) ──────
   // Dipakai untuk memutuskan apakah pre-embed perlu dijalankan di
   // Stage A. Keputusan retrieval final dibuat SETELAH klarifikasi
   // (augmentedText final + files ter-load).
+  const isPureAttachmentListIntent = (value: string): boolean => {
+    const lower = value.toLowerCase();
+    if (!lower) return false;
+    const disallowed = [
+      "ringkas",
+      "rangkum",
+      "summar",
+      "jelaskan",
+      "explain",
+      "analisis",
+      "analyze",
+      "baca isi",
+      "read the",
+      "ekstrak",
+      "extract",
+      "terjemah",
+      "translate",
+      "kutip",
+      "cite",
+      "kutipan",
+      "citation",
+      "bandingkan",
+      "compare",
+      "temukan",
+      "find the",
+    ];
+    if (disallowed.some((keyword) => lower.includes(keyword))) return false;
+    const allowed = [
+      "list",
+      "daftar",
+      "apa saja",
+      "what are",
+      "how many",
+      "berapa",
+      "sebutkan",
+      "mention",
+      "semuanya",
+      "semua masuk",
+      "masuk semua",
+      "oke semua",
+      "cukup jawab",
+      "just answer",
+      "testing",
+    ];
+    return allowed.some((keyword) => lower.includes(keyword));
+  };
+
+  const userMessageMarker = "\nPesan pengguna:\n";
+  const markerIndex = text.indexOf(userMessageMarker);
+  const earlyInstruction = (
+    text.startsWith("Konteks pesan RensChat:\n") && markerIndex >= 0
+      ? text.slice(markerIndex + userMessageMarker.length)
+      : text
+  ).trim();
+  const pureAttachmentListIntent =
+    attachmentIds.length > 0 && isPureAttachmentListIntent(earlyInstruction);
+
   const textOnlyComplexity = env.RAG_SMART_EMBEDDING
     ? classifyPromptComplexity({ text, attachmentIds })
     : null;
   const shouldPreEmbed =
     env.EMBEDDING_ENABLED &&
+    !pureAttachmentListIntent &&
     (textOnlyComplexity === null || textOnlyComplexity.category === "complex");
 
   logger.debug(
@@ -214,54 +567,66 @@ async function executeTurn(
     "embedding complexity (pre-retrieval)",
   );
 
-  // ── Stage A: Paralel loading ─────────────────────────────────────
-  const [session, user, history, files, attachmentDigests, preEmbedVec] =
-    await Promise.all([
-      SessionModel.findOne({ _id: sessionId, userId }).lean(),
-      UserModel.findById(userId).select("+savedNotes").lean(),
-      MessageModel.find({
-        sessionId,
-        _id: { $ne: userMessageId },
-        summarized: { $ne: true },
-      })
-        .sort({ createdAt: 1 })
-        .lean(),
-      FileDocModel.find({
-        sessionId,
-        status: { $in: ["ready", "processing"] },
-        expired: { $ne: true },
-      })
-        .sort({ createdAt: 1 })
-        .lean(),
-      (async () => {
-        if (attachmentIds.length === 0) return [];
-        const attDocs = await FileDocModel.find({ _id: { $in: attachmentIds } })
-          .select({ mime: 1, digest: 1 })
-          .lean();
-        return attDocs
-          .filter((d) => d.mime.startsWith("image/") && d.digest !== undefined)
-          .map((d) => ({
-            summary: d.digest?.summary,
-            ocrText: d.digest?.ocrText,
-          }));
-      })(),
-      (async () => {
-        if (!shouldPreEmbed) return null;
-        try {
-          const vecs = await embedTexts([text], "query", signal);
-          return vecs[0] ?? null;
-        } catch (err) {
-          if (err instanceof EmbeddingError && err.aborted) {
-            return null;
-          }
-          logger.warn({ err }, "pre-embed query failed");
-          return null;
-        }
-      })(),
-    ]);
+  // ── Stage A: Paralel loading (history dibatasi) ─────────────────
+  const [session, user, history] = await Promise.all([
+    SessionModel.findOne({ _id: sessionId, userId }).lean(),
+    UserModel.findById(userId).select("+savedNotes").lean(),
+    loadBoundedHistory({
+      sessionId,
+      excludeMessageId: userMessageId,
+      tokenBudget: env.HISTORY_TOKEN_BUDGET,
+      signal,
+    }),
+  ]);
 
   if (!session) throw AppError.notFound();
   if (!user) throw AppError.unauthorized();
+
+  // Lampiran reply yang dirujuk ikut disertakan di manifest agar file
+  // aktif dan file referensi tidak terpotong batas baca file.
+  const referenceAttachmentIds = collectReferenceAttachmentIds(
+    history,
+    earlyInstruction,
+  );
+  const mustIncludeFileIds = Array.from(
+    new Set([
+      ...attachmentIds.map(String),
+      ...referenceAttachmentIds,
+    ]),
+  );
+
+  const [files, attachmentDigests, preEmbedVec] = await Promise.all([
+    loadBoundedFiles({
+      sessionId,
+      mustInclude: mustIncludeFileIds,
+      signal,
+    }),
+    (async () => {
+      if (attachmentIds.length === 0) return [];
+      const attDocs = await FileDocModel.find({ _id: { $in: attachmentIds } })
+        .select({ mime: 1, digest: 1 })
+        .lean();
+      return attDocs
+        .filter((d) => d.mime.startsWith("image/") && d.digest !== undefined)
+        .map((d) => ({
+          summary: d.digest?.summary,
+          ocrText: d.digest?.ocrText,
+        }));
+    })(),
+    (async () => {
+      if (!shouldPreEmbed) return null;
+      try {
+        const vecs = await embedTexts([text], "query", signal);
+        return vecs[0] ?? null;
+      } catch (err) {
+        if (err instanceof EmbeddingError && err.aborted) {
+          return null;
+        }
+        logger.warn({ err }, "pre-embed query failed");
+        return null;
+      }
+    })(),
+  ]);
 
   let finalStatus: RunTurnResult["status"] = "error";
   let finalUsage: Usage | undefined;
@@ -285,14 +650,30 @@ async function executeTurn(
         userId,
         expired: { $ne: true },
       })
-        .select({ mime: 1, status: 1, error: 1, name: 1 })
+        .select({
+          mime: 1,
+          status: 1,
+          error: 1,
+          name: 1,
+          indexStatus: 1,
+        })
         .lean();
 
-      if (attachments.length !== attachedIds.length) {
+      const attachmentsById = new Map(
+        attachments.map((file) => [String(file._id), file]),
+      );
+      const orderedAttachments = attachedIds.flatMap((id) => {
+        const file = attachmentsById.get(id);
+        return file ? [file] : [];
+      });
+
+      if (orderedAttachments.length !== attachedIds.length) {
         throw AppError.badRequest("Some attachments no longer exist");
       }
 
-      const failed = attachments.filter((file) => file.status !== "ready");
+      const failed = orderedAttachments.filter(
+        (file) => file.status !== "ready",
+      );
 
       if (failed.length > 0) {
         throw AppError.badRequest("Attachments not ready", {
@@ -303,8 +684,53 @@ async function executeTurn(
         });
       }
 
+      if (pureAttachmentListIntent) {
+        const lines = orderedAttachments.map((file, index) => {
+          const ready = file.status === "ready";
+          const indexed = file.indexStatus === "ready";
+          const label = ready
+            ? indexed
+              ? "siap dan terindeks"
+              : "siap (belum terindeks)"
+            : "belum siap";
+          return `${index + 1}. ${file.name} — ${label}`;
+        });
+        const complete = orderedAttachments.length === attachedIds.length;
+        const summary = complete
+          ? `Ada ${orderedAttachments.length} file pada pesan ini:`
+          : `Terverifikasi ${orderedAttachments.length} dari ${attachedIds.length} file pada pesan ini:`;
+
+        logger.info(
+          {
+            runId: messageId.toString(),
+            sessionId: sessionId.toString(),
+            intent: "attachment_list",
+            requested: attachmentIds.length,
+            verified: orderedAttachments.length,
+          },
+          "attachment list intent",
+        );
+
+        const listBlock: Block = {
+          type: "text",
+          markdown: `${summary}\n\n${lines.join("\n")}`,
+        };
+
+        emitter.emitAtomic(listBlock);
+        await saveAssistantMessage(
+          messageId,
+          sessionId,
+          userId,
+          [listBlock],
+          "done",
+        );
+        finalStatus = "done";
+        transition("DONE");
+        return { status: "done", blocks: [listBlock] };
+      }
+
       const imageIds = new Set(
-        attachments
+        orderedAttachments
           .filter((file) => file.mime.startsWith("image/"))
           .map((file) => String(file._id)),
       );
@@ -343,14 +769,7 @@ async function executeTurn(
 
     // Saat user memakai Reply atau menempel teks, composer membungkus
     // konteks tersebut. Hanya instruksi user yang boleh memicu edit.
-    const userMessageMarker = "\nPesan pengguna:\n";
-    const markerIndex = text.indexOf(userMessageMarker);
-
-    const instruction = (
-      text.startsWith("Konteks pesan RensChat:\n") && markerIndex >= 0
-        ? text.slice(markerIndex + userMessageMarker.length)
-        : text
-    ).trim();
+    const instruction = earlyInstruction;
 
     const normalized = instruction
       .toLowerCase()
@@ -382,12 +801,24 @@ async function executeTurn(
         command,
       );
 
+    const pdfPlacement =
+      plan.mode === "auto" &&
+      files.some(
+        (f) => f.mime === "application/pdf" || /\.pdf$/i.test(f.name),
+      ) &&
+      /\b(?:pdf|halaman|page)\b/i.test(command) &&
+      /(?:gambar|foto|logo|image|photo|picture|signature|tanda tangan|stempel|\.(?:png|jpe?g|webp))/i.test(
+        command,
+      ) &&
+      /(?:tempel|masuk[ki]|sisip|pasang|taruh|letak|tambah|gabung|insert|place|paste|put|add|overlay|embed|stamp)/i.test(
+        command,
+      );
     const requestsImageEdit =
       startsWithEditAction &&
       (mentionsVisualTarget || plan.referenceImageIds.length > 0) &&
       !asksForCodeOrInstructions;
 
-    if (asksCapability || requestsImageEdit) {
+    if (!pdfPlacement && (asksCapability || requestsImageEdit)) {
       signal.throwIfAborted();
 
       const english =
@@ -482,23 +913,25 @@ async function executeTurn(
     const explicitMediaMode =
       plan.mode === "image" ||
       plan.mode === "video" ||
-      (mediaAction.test(text) &&
+      (!pdfPlacement &&
+        mediaAction.test(text) &&
         (mediaNoun.test(text) || plan.referenceImageIds.length > 0));
-    const question = explicitMediaMode
-      ? null
-      : detectClarification({
-          text,
-          attachmentIds,
-          files: files.map((f) => ({
-            _id: f._id,
-            name: f.name,
-            status: f.status,
-            origin: f.origin,
-            createdAt: f.createdAt,
-          })),
-          history: history.map((m) => ({ role: m.role, blocks: m.blocks })),
-          enabled: env.CLARIFICATION_ENABLED,
-        });
+    const question =
+      explicitMediaMode || pdfPlacement
+        ? null
+        : detectClarification({
+            text,
+            attachmentIds,
+            files: files.map((f) => ({
+              _id: f._id,
+              name: f.name,
+              status: f.status,
+              origin: f.origin,
+              createdAt: f.createdAt,
+            })),
+            history: history.map((m) => ({ role: m.role, blocks: m.blocks })),
+            enabled: env.CLARIFICATION_ENABLED,
+          });
 
     if (question) {
       try {
@@ -546,7 +979,10 @@ async function executeTurn(
     });
     const retrievalDecision = decideRetrieval({
       complexity: finalComplexity.category,
-      files: files.map((f) => ({ _id: f._id, status: f.status })),
+      files: files.map((f) => ({
+        _id: f._id,
+        status: attachmentIds.includes(String(f._id)) ? "ready" : f.status,
+      })),
       attachmentIds,
       enabled: env.RAG_ENABLED,
     });
@@ -597,7 +1033,7 @@ async function executeTurn(
         retrieved = await Promise.race([
           retrieveRelevantChunks(augmentedText, {
             sessionId,
-            excludeFileIds: attachmentIds,
+            // Include newly attached documents and prior session files in retrieval.
             topK: env.RAG_TOP_K,
             queryVec: queryVecPromise,
             signal,
@@ -652,7 +1088,7 @@ async function executeTurn(
     }
 
     const selectedNotes = selectNotes(user.savedNotes ?? [], augmentedText);
-    const { messages } = await buildContext({
+    const { messages, reference, overBudget } = await buildContext({
       session: { summary: session.summary ?? "" },
       user: {
         timezone: user.timezone,
@@ -665,6 +1101,7 @@ async function executeTurn(
         _id: m._id,
         role: m.role,
         blocks: m.blocks,
+        attachmentIds: m.attachmentIds,
         status: m.status,
         llm: m.llm,
       })),
@@ -684,6 +1121,31 @@ async function executeTurn(
       ...(extraSystemMessages.length > 0 ? { extraSystemMessages } : {}),
     });
 
+    if (reference) {
+      logger.info(
+        {
+          runId: messageId.toString(),
+          sessionId: sessionId.toString(),
+          referenceMessageId: reference.messageId,
+          referenceAttachmentCount: reference.attachmentCount,
+          reason: reference.reason,
+        },
+        "short follow-up reference resolved",
+      );
+    }
+
+    if (overBudget) {
+      logger.info(
+        {
+          metric: "turn.estimate.over_budget.v1",
+          runId: messageId.toString(),
+          sessionId: sessionId.toString(),
+          target: env.TURN_CONTEXT_TOKEN_TARGET,
+        },
+        "context estimate exceeds budget",
+      );
+    }
+
     const harness = classifyTurn({
       text: augmentedText,
       attachmentCount: attachmentIds.length,
@@ -698,9 +1160,69 @@ async function executeTurn(
       "harness decision",
     );
 
+    const identityKind = detectDirectIdentityQuestion(text);
+
+    if (identityKind) {
+      transition("GENERATING");
+      selectedModel(harness.model, false);
+
+      const asksMainModel =
+        /\bmain\s*model\b/i.test(text) ||
+        /\bmodel\s+(?:utama|main)\b/i.test(text) ||
+        /\bmodel\s+(?:utamanya|mainnya)\b/i.test(text);
+      const reportedModel = asksMainModel ? env.MODEL_MAIN : harness.model;
+
+      const identityBlocks: Block[] = [
+        {
+          type: "text",
+          markdown: buildIdentityAnswer(identityKind, text, reportedModel),
+        },
+      ];
+
+      for (const block of identityBlocks) {
+        emitter.emitAtomic(block);
+      }
+
+      await saveAssistantMessage(
+        messageId,
+        sessionId,
+        userId,
+        identityBlocks,
+        "done",
+      );
+
+      finalStatus = "done";
+      transition("DONE");
+
+      return {
+        status: "done",
+        blocks: identityBlocks,
+      };
+    }
+
     // ── Prompt cache lookup (Phase 2) ───────────────────────────────
     const isMediaGeneration = explicitMediaMode;
-    const fileAction = explicitMediaMode ? undefined : detectFileAction(text);
+    const directPlacement =
+      pdfPlacement &&
+      !/\b(?:lalu|kemudian|terus|setelah itu|dan|and|then|hingga|sampai)\b|\d\s*[-–,]\s*\d/i.test(
+        command,
+      ) &&
+      /^(?:(?:bre|bro|please|tolong|coba|bantu)[, ]+)*(?:tempel|masuk|sisip|pasang|taruh|letak|tambah|insert|place|paste|put|add|overlay|embed|stamp)/i.test(
+        command,
+      ) &&
+      /\b(?:halaman|page)\s*(?:ke[- ]*)?\d+/i.test(command);
+    const candidates = attachmentIds.length
+      ? files.filter((f) => attachmentIds.includes(String(f._id)))
+      : files;
+    const uniquePair =
+      candidates.filter((f) => f.mime === "application/pdf").length === 1 &&
+      candidates.filter((f) => f.mime.startsWith("image/")).length === 1;
+    const fileAction =
+      directPlacement && uniquePair
+        ? "place_image_in_pdf"
+        : explicitMediaMode || pdfPlacement
+          ? undefined
+          : detectFileAction(text);
 
     const terminalIntent =
       !explicitMediaMode &&
@@ -713,6 +1235,7 @@ async function executeTurn(
 
     if (
       env.PROMPT_CACHE_ENABLED &&
+      !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
       !terminalIntent
@@ -826,12 +1349,111 @@ async function executeTurn(
 
     transition("GENERATING");
 
+    // ── Phase 9: semantic answer cache lookup ──────────────────────
+    if (
+      env.SEMANTIC_CACHE_ENABLED &&
+      env.EMBEDDING_ENABLED &&
+      !pdfPlacement &&
+      !isMediaGeneration &&
+      !fileAction &&
+      !terminalIntent &&
+      attachmentIds.length === 0 &&
+      retrieved.length === 0 &&
+      clarificationInfo === undefined &&
+      history.length === 0 &&
+      referenceAttachmentIds.length === 0
+    ) {
+      const personalityFingerprint = fingerprintString(
+        JSON.stringify([
+          user.personality?.mode ?? "auto",
+          user.personality?.note ?? "",
+          selectedNotes,
+        ]),
+      );
+      const toolsFingerprint = fingerprintString(
+        [...allowedToolNames].sort().join(","),
+      );
+      const generationMode = generation?.mode ?? "auto";
+
+      if (
+        isSemanticEligible({
+          prompt: augmentedText,
+          attachmentCount: attachmentIds.length,
+          retrievedCount: retrieved.length,
+          historyLength: history.length,
+          referenceAttachmentCount: referenceAttachmentIds.length,
+          hasClarification: clarificationInfo !== undefined,
+          hasFileAction: Boolean(fileAction),
+          hasTerminalIntent: Boolean(terminalIntent),
+          hasMediaGeneration: isMediaGeneration,
+          hasPdfPlacement: Boolean(pdfPlacement),
+        })
+      ) {
+        const lookup = await lookupSemantic({
+          userId: userId.toString(),
+          provider: env.LLM_PROVIDER,
+          model: harness.model,
+          reasoning: harness.reasoning,
+          maxTokens: harness.maxTokens,
+          personalityFingerprint,
+          toolsFingerprint,
+          generationMode,
+          prompt: augmentedText,
+        });
+
+        if (lookup) {
+          const cachedBlocks = lookup.entry.answer.blocks;
+          const cachedUsage = lookup.entry.answer.usage;
+          const cachedSources = lookup.entry.answer.sources;
+
+          if (cachedSources && cachedSources.length > 0) {
+            sseSend("sources", { sources: cachedSources });
+          }
+          selectedModel(harness.model, true);
+          for (const block of cachedBlocks) {
+            emitter.emitAtomic(block);
+          }
+
+          await saveAssistantMessage(
+            messageId,
+            sessionId,
+            userId,
+            cachedBlocks,
+            "done",
+            {
+              ...(cachedUsage !== undefined ? { usage: cachedUsage } : {}),
+              ...(cachedSources !== undefined
+                ? { sources: cachedSources }
+                : {}),
+            },
+          );
+
+          finalStatus = "done";
+          finalUsage = cachedUsage;
+
+          void maybeSummarize(sessionId).catch((err: unknown) => {
+            logger.warn(
+              { err },
+              "maybeSummarize fire-and-forget failed (semantic cache hit)",
+            );
+          });
+
+          transition("DONE");
+
+          return {
+            status: "done",
+            blocks: cachedBlocks,
+            ...(cachedUsage !== undefined ? { usage: cachedUsage } : {}),
+          };
+        }
+      }
+    }
+
     // ── Agent loop ──────────────────────────────────────────────────
     const selected =
       fileAction || explicitMediaMode ? env.MODEL_MAIN : harness.model;
     selectedModel(selected, false);
 
-    const toolStarts = new Map<string, number>();
     const result = await runAgent({
       messages,
       ...(fileAction ? { fileAction } : {}),
@@ -839,7 +1461,16 @@ async function executeTurn(
         ? { requestedFileNames: requestedFiles(text) }
         : {}),
       ...(terminalIntent ? { terminalIntent } : {}),
-      tools: buildToolDefinitions(plan.allowedMediaTools),
+      tools: buildToolDefinitions(plan.allowedMediaTools).filter(
+        (tool) =>
+          !pdfPlacement ||
+          ![
+            "generate_image",
+            "generate_video_cosmos",
+            "generate_video_python",
+            "generate_pdf",
+          ].includes(tool.function.name),
+      ),
       userId,
       sessionId,
       messageId,
@@ -850,24 +1481,11 @@ async function executeTurn(
       sseSend,
       callbacks: {
         onToolStart: (callId, name) => {
-          toolStarts.set(callId, performance.now());
+          tools.start(callId, name);
           sseSend("tool.start", { callId, name });
         },
-        onToolEnd: (callId, ok, summary) => {
-          const start = toolStarts.get(callId);
-          toolStarts.delete(callId);
-          logger.info(
-            {
-              metric: "turn.tool.v1",
-              runId: String(messageId),
-              ok,
-              elapsedMs:
-                start === undefined
-                  ? undefined
-                  : Math.round(performance.now() - start),
-            },
-            "tool outcome",
-          );
+        onToolEnd: (callId, ok, summary, toolErrorCode) => {
+          tools.end(callId, ok, toolErrorCode);
           sseSend("tool.end", { callId, ok, summary });
         },
       },
@@ -883,6 +1501,7 @@ async function executeTurn(
       askClarification: (q) => askClarification(q, "GENERATING"),
     });
 
+    tools.flush(result.aborted ? "TURN_ABORTED" : "TOOL_NOT_COMPLETED");
     finalStatus = result.aborted ? "aborted" : result.error ? "error" : "done";
     finalUsage = result.usage;
     finalError = result.error;
@@ -921,6 +1540,71 @@ async function executeTurn(
         ...(result.toolCalls.length > 0 ? { toolCalls: result.toolCalls } : {}),
         createdAt: Date.now(),
       });
+    }
+
+    // ── Phase 9: semantic answer cache store ───────────────────────
+    if (
+      env.SEMANTIC_CACHE_ENABLED &&
+      env.EMBEDDING_ENABLED &&
+      finalStatus === "done" &&
+      !wasTruncated &&
+      result.toolCalls.length === 0 &&
+      result.blocks.length > 0 &&
+      !pdfPlacement &&
+      !isMediaGeneration &&
+      !fileAction &&
+      !terminalIntent &&
+      attachmentIds.length === 0 &&
+      retrieved.length === 0 &&
+      clarificationInfo === undefined &&
+      history.length === 0 &&
+      referenceAttachmentIds.length === 0
+    ) {
+      if (
+        isSemanticEligible({
+          prompt: augmentedText,
+          attachmentCount: attachmentIds.length,
+          retrievedCount: retrieved.length,
+          historyLength: history.length,
+          referenceAttachmentCount: referenceAttachmentIds.length,
+          hasClarification: clarificationInfo !== undefined,
+          hasFileAction: Boolean(fileAction),
+          hasTerminalIntent: Boolean(terminalIntent),
+          hasMediaGeneration: isMediaGeneration,
+          hasPdfPlacement: Boolean(pdfPlacement),
+        })
+      ) {
+        const personalityFingerprint = fingerprintString(
+          JSON.stringify([
+            user.personality?.mode ?? "auto",
+            user.personality?.note ?? "",
+            selectedNotes,
+          ]),
+        );
+        const toolsFingerprint = fingerprintString(
+          [...allowedToolNames].sort().join(","),
+        );
+        const generationMode = generation?.mode ?? "auto";
+
+        void storeSemantic({
+          userId: userId.toString(),
+          provider: env.LLM_PROVIDER,
+          model: harness.model,
+          reasoning: harness.reasoning,
+          maxTokens: harness.maxTokens,
+          personalityFingerprint,
+          toolsFingerprint,
+          generationMode,
+          prompt: augmentedText,
+          answer: {
+            blocks: result.blocks,
+            ...(result.usage !== undefined ? { usage: result.usage } : {}),
+            ...(savedSources !== undefined ? { sources: savedSources } : {}),
+          },
+        }).catch((err: unknown) => {
+          logger.debug({ err }, "semantic cache store failed");
+        });
+      }
     }
 
     if (finalStatus === "done" && !wasTruncated) {
@@ -999,6 +1683,7 @@ async function executeTurn(
       ...(wasTruncated ? { truncated: true } : {}),
     };
   } catch (err) {
+    tools.flush(signal.aborted ? "TURN_ABORTED" : "TURN_FAILED");
     try {
       const partialStatus = signal.aborted ? "aborted" : "error";
       await saveAssistantMessage(

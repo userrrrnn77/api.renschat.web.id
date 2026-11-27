@@ -11,6 +11,8 @@ import "./ui.js";
 import "./files.js";
 import { PdfDocumentSchema } from "./pdf.js";
 import "./attachments.js";
+import "./editPdfImage.js";
+import "./workbook.js";
 import "./terminal.js";
 import "./generateImage.js";
 import "./generateVideoCosmos.js";

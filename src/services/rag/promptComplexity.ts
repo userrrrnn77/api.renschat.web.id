@@ -113,10 +113,7 @@ export function decideRetrieval(
     return { needsRetrieval: false, needsEmbedding: false };
   }
 
-  const inlined = new Set(input.attachmentIds);
-  const available = input.files.some(
-    (f) => f.status === "ready" && !inlined.has(String(f._id)),
-  );
+  const available = input.files.some((f) => f.status === "ready");
   if (!available) {
     return { needsRetrieval: false, needsEmbedding: false };
   }

@@ -9,6 +9,8 @@ import { MessageModel } from "../../models/Message.js";
 import { SessionModel } from "../../models/Session.js";
 import { getStorage } from "../../storage/index.js";
 import { logger } from "../../config/logger.js";
+import { deleteFileDocById } from "../uploads/delete.js";
+import { releaseExpiredReservations } from "../uploads/quota.js";
 
 const INTERVAL_MS = 15 * 60_000;
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -60,13 +62,10 @@ async function cleanStaleFiles(): Promise<void> {
     .select({ _id: 1, storage: 1 })
     .lean()) as unknown as StorageRef[];
 
-  const storage = getStorage();
   let deleted = 0;
   for (const doc of stale) {
     try {
-      await FileDocModel.deleteOne({ _id: doc._id });
-      await ChunkModel.deleteMany({ fileId: doc._id });
-      await storage.delete(doc.storage.key).catch(() => {});
+      await deleteFileDocById(doc._id);
       deleted++;
     } catch (err) {
       logger.warn(
@@ -119,13 +118,10 @@ async function cleanOrphanUploads(): Promise<void> {
   const orphans = candidates.filter((c) => !referenced.has(String(c._id)));
   if (orphans.length === 0) return;
 
-  const storage = getStorage();
   let deleted = 0;
   for (const doc of orphans) {
     try {
-      await FileDocModel.deleteOne({ _id: doc._id });
-      await ChunkModel.deleteMany({ fileId: doc._id });
-      await storage.delete(doc.storage.key).catch(() => {});
+      await deleteFileDocById(doc._id);
       deleted++;
     } catch (err) {
       logger.warn(
@@ -148,12 +144,10 @@ async function cleanOrphans(): Promise<void> {
     .select({ _id: 1, storage: 1 })
     .lean()) as unknown as StorageRef[];
 
-  const storage = getStorage();
   let deletedFiles = 0;
   for (const f of orphanFiles) {
     try {
-      await storage.delete(f.storage.key).catch(() => {});
-      await FileDocModel.deleteOne({ _id: f._id });
+      await deleteFileDocById(f._id);
       deletedFiles++;
     } catch (err) {
       logger.warn({ err, fileId: String(f._id) }, "cleanup orphan file failed");
@@ -256,6 +250,11 @@ async function runOnce(): Promise<void> {
     await cleanStaleFiles();
   } catch (err) {
     logger.warn({ err }, "cleanStaleFiles failed");
+  }
+  try {
+    await releaseExpiredReservations();
+  } catch (err) {
+    logger.warn({ err }, "releaseExpiredReservations failed");
   }
   try {
     await cleanOrphanUploads();

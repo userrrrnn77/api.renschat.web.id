@@ -35,6 +35,10 @@ export const r2Storage: StorageProvider = {
     return ref;
   },
 
+  async writeAt(key, bytes, mime) {
+    await client.write(key, bytes, { type: mime });
+  },
+
   async presignPut(
     prefix: StoragePrefix,
     name: string,

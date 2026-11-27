@@ -64,6 +64,25 @@ function maxTokensWithMediaBudget(base: number, input: HarnessInput): number {
   return base;
 }
 
+function highEffort(input: HarnessInput): HarnessDecision {
+  // reasoning="high" → 16384 thinking budget. maxTokens harus
+  // mengalokasikan thinking budget yang SAMA + headroom output.
+  // Sebelumnya budget diambil dari env.REASONING_DEFAULT (bisa "off"
+  // atau "low") padahal reasoning-nya dipaksa "high" → mismatch.
+  const HIGH_REASONING_BUDGET = 16384;
+  const HIGH_MIN_OUTPUT = 8192; // headroom untuk tool call / file panjang
+  return {
+    complexity: "complex",
+    model: env.MODEL_MAIN,
+    reasoning: "high",
+    maxTokens: maxTokensWithMediaBudget(
+      Math.max(env.MAX_OUTPUT_TOKENS, HIGH_MIN_OUTPUT) +
+        HIGH_REASONING_BUDGET,
+      input,
+    ),
+  };
+}
+
 export function classifyTurn(input: HarnessInput): HarnessDecision {
   if (!env.HARNESS_ENABLED) {
     return {
@@ -72,6 +91,12 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
       reasoning: env.REASONING_DEFAULT,
       maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
     };
+  }
+
+  if ((input.generation?.mode ?? "auto") === "auto" &&
+      (input.attachmentCount > 0 || input.hasRetrieval || (input.fileCount > 0 &&
+        /\b(pdf|halaman|page|slide|sheet|file|lampiran|dokumen|tadi|tersebut|workbook|attachment)\b/i.test(input.text)))) {
+    return highEffort(input);
   }
 
   // §8.6: mode generation eksplisit ATAU kata kunci media → paksa MODEL_MAIN.
@@ -122,22 +147,7 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
     /\b\d+[\+\-\*\/\^]\d+\b/.test(input.text);
 
   if (isComplex) {
-    // reasoning="high" → 16384 thinking budget. maxTokens harus
-    // mengalokasikan thinking budget yang SAMA + headroom output.
-    // Sebelumnya budget diambil dari env.REASONING_DEFAULT (bisa "off"
-    // atau "low") padahal reasoning-nya dipaksa "high" → mismatch.
-    const HIGH_REASONING_BUDGET = 16384;
-    const HIGH_MIN_OUTPUT = 8192; // headroom untuk tool call / file panjang
-    return {
-      complexity: "complex",
-      model: env.MODEL_MAIN,
-      reasoning: "high",
-      maxTokens: maxTokensWithMediaBudget(
-        Math.max(env.MAX_OUTPUT_TOKENS, HIGH_MIN_OUTPUT) +
-          HIGH_REASONING_BUDGET,
-        input,
-      ),
-    };
+    return highEffort(input);
   }
 
   return {

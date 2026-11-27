@@ -9,9 +9,38 @@ export interface SafetyInput {
   attachmentDigests?: Array<{ summary?: string; ocrText?: string }>;
 }
 
+export type SafetyReasonCode =
+  | "SAFETY_DISABLED"
+  | "SAFE"
+  | "UNSAFE"
+  | "SAFETY_TIMEOUT"
+  | "SAFETY_AMBIGUOUS"
+  | "SAFETY_ERROR";
+
 export interface SafetyResult {
   safe: boolean;
   category?: string;
+  reasonCode: SafetyReasonCode;
+}
+
+export interface SafetyClassifierArgs {
+  model: string;
+  prompt: string;
+}
+
+export interface SafetyClassifierResult {
+  content: string;
+}
+
+export type SafetyClassifier = (
+  args: SafetyClassifierArgs,
+) => Promise<SafetyClassifierResult>;
+
+export interface CheckSafetyOptions {
+  classifier?: SafetyClassifier;
+  enabled?: boolean;
+  timeoutMs?: number;
+  windowChars?: number;
 }
 
 const SAFETY_PROMPT = `Analyze the user input below for policy violations. 
@@ -24,52 +53,180 @@ Respond with a single word on the first line: "safe" or "unsafe". If unsafe, add
 User input:
 `;
 
-export async function checkSafety(input: SafetyInput): Promise<SafetyResult> {
-  if (!env.SAFETY_ENABLED) return { safe: true };
+const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_WINDOW_CHARS = 4000;
 
+const defaultClassifier: SafetyClassifier = async ({ model, prompt }) => {
+  const res = await chat({
+    model,
+    messages: [{ role: "user", content: prompt }],
+    temperature: 0,
+    max_tokens: 20,
+  });
+  return { content: res.choices[0]?.message.content ?? "" };
+};
+
+function readPositiveInt(raw: string | undefined, fallback: number): number {
+  const n = raw !== undefined ? Number(raw) : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function buildCombined(input: SafetyInput): string {
   const digestsText = (input.attachmentDigests ?? [])
     .map((d) => [d.summary ?? "", d.ocrText ?? ""].join("\n"))
     .filter((s) => s.trim().length > 0)
     .join("\n\n");
 
-  const combined = [input.text, digestsText]
+  return [input.text, digestsText]
     .filter((s) => s.trim().length > 0)
-    .join("\n\n---\n\n")
-    .slice(0, 4000);
+    .join("\n\n---\n\n");
+}
 
-  try {
-    const res = await chat({
-      model: env.MODEL_SAFETY,
-      messages: [{ role: "user", content: SAFETY_PROMPT + combined }],
-      temperature: 0,
-      max_tokens: 20,
-    });
-    const out = (res.choices[0]?.message.content ?? "").trim().toLowerCase();
+function buildWindows(text: string, windowChars: number): string[] {
+  if (text.length <= windowChars) return [text];
+  const head = text.slice(0, windowChars);
+  const midStart = Math.max(
+    0,
+    Math.floor(text.length / 2) - Math.floor(windowChars / 2),
+  );
+  const middle = text.slice(midStart, midStart + windowChars);
+  const tail = text.slice(-windowChars);
+  return [head, middle, tail];
+}
 
-    // Cek "unsafe" dulu — string "unsafe" mengandung substring "safe",
-    // jadi urutan pengecekan ini krusial. Jangan dibalik.
-    if (out.includes("unsafe")) {
-      const category = out.split("\n")[1]?.trim() || undefined;
-      logger.warn(
-        { category, preview: out.slice(0, 100) },
-        "safety: input flagged unsafe",
+function withTimeout(
+  p: Promise<SafetyClassifierResult>,
+  ms: number,
+): Promise<SafetyClassifierResult | "timeout"> {
+  return new Promise<SafetyClassifierResult | "timeout">((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve("timeout");
+    }, ms);
+    timer.unref?.();
+    p.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function parseClassifierOutput(raw: string): SafetyResult {
+  const out = raw.trim().toLowerCase();
+
+  // Cek "unsafe" dulu — string "unsafe" mengandung substring "safe",
+  // jadi urutan pengecekan ini krusial. Jangan dibalik.
+  if (out.includes("unsafe")) {
+    const category = out.split("\n")[1]?.trim() || undefined;
+    return {
+      safe: false,
+      reasonCode: "UNSAFE",
+      ...(category !== undefined ? { category } : {}),
+    };
+  }
+  if (out.includes("safe")) {
+    return { safe: true, reasonCode: "SAFE" };
+  }
+  return {
+    safe: false,
+    reasonCode: "SAFETY_AMBIGUOUS",
+    category: "ambiguous",
+  };
+}
+
+function logDecision(reasonCode: SafetyReasonCode): void {
+  logger.info(
+    { metric: "safety.decision.v1", reasonCode },
+    "safety decision",
+  );
+}
+
+export async function checkSafety(
+  input: SafetyInput,
+  opts: CheckSafetyOptions = {},
+): Promise<SafetyResult> {
+  const enabled = opts.enabled ?? env.SAFETY_ENABLED;
+  if (!enabled) {
+    logDecision("SAFETY_DISABLED");
+    return { safe: true, reasonCode: "SAFETY_DISABLED" };
+  }
+
+  const classifier = opts.classifier ?? defaultClassifier;
+  const timeoutMs =
+    opts.timeoutMs ??
+    readPositiveInt(process.env.SAFETY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
+  const windowChars =
+    opts.windowChars ??
+    readPositiveInt(process.env.SAFETY_WINDOW_CHARS, DEFAULT_WINDOW_CHARS);
+
+  const combined = buildCombined(input);
+  if (combined.trim().length === 0) {
+    logDecision("SAFE");
+    return { safe: true, reasonCode: "SAFE" };
+  }
+
+  const windows = buildWindows(combined, windowChars);
+
+  for (let i = 0; i < windows.length; i += 1) {
+    const windowText = windows[i] as string;
+    const prompt = SAFETY_PROMPT + windowText;
+
+    let raw: string;
+    try {
+      const raced = await withTimeout(
+        classifier({ model: env.MODEL_SAFETY, prompt }),
+        timeoutMs,
       );
+      if (raced === "timeout") {
+        logger.warn(
+          { windowIndex: i, reasonCode: "SAFETY_TIMEOUT" },
+          "safety: classifier timeout",
+        );
+        logDecision("SAFETY_TIMEOUT");
+        return {
+          safe: false,
+          reasonCode: "SAFETY_TIMEOUT",
+          category: "timeout",
+        };
+      }
+      raw = raced.content;
+    } catch (err) {
+      logger.warn({ err, windowIndex: i }, "safety: classifier failed");
+      logDecision("SAFETY_ERROR");
       return {
         safe: false,
-        ...(category !== undefined ? { category } : {}),
+        reasonCode: "SAFETY_ERROR",
+        category: "classifier_error",
       };
     }
-    if (out.includes("safe")) {
-      return { safe: true };
-    }
 
-    logger.warn(
-      { raw: out.slice(0, 200) },
-      "safety: ambiguous output, failing open",
-    );
-    return { safe: true };
-  } catch (err) {
-    logger.warn({ err }, "safety check failed; failing open");
-    return { safe: true };
+    const parsed = parseClassifierOutput(raw);
+    if (!parsed.safe) {
+      logger.warn(
+        {
+          category: parsed.category,
+          reasonCode: parsed.reasonCode,
+          windowIndex: i,
+        },
+        "safety: input flagged",
+      );
+      logDecision(parsed.reasonCode);
+      return parsed;
+    }
   }
+
+  logDecision("SAFE");
+  return { safe: true, reasonCode: "SAFE" };
 }

@@ -12,8 +12,7 @@ import { TurnReceiptModel } from "../models/TurnReceipt.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam as parseSessionId } from "../utils/params.js";
-import { getStorage } from "../storage/index.js";
-import { logger } from "../config/logger.js";
+import { deleteFileDoc } from "../services/uploads/delete.js";
 import { makePublicLineFilter } from "../services/chat/publicProse.js";
 import { listToolNames } from "../services/tools/registry.js";
 
@@ -131,6 +130,38 @@ export async function getSession(req: Request, res: Response): Promise<void> {
   const hasMore = msgs.length > q.limit;
   const page = hasMore ? msgs.slice(0, q.limit) : msgs;
   page.reverse();
+
+  const attachmentIds = [
+    ...new Set(
+      page.flatMap((message) => (message.attachmentIds ?? []).map(String)),
+    ),
+  ];
+
+  const attachmentDocs = attachmentIds.length
+    ? await FileDocModel.find({
+        _id: { $in: attachmentIds },
+        sessionId: session._id,
+        userId,
+      })
+        .select({ _id: 1, name: 1, mime: 1, size: 1 })
+        .lean()
+    : [];
+
+  const attachmentById = new Map(
+    attachmentDocs.map(
+      (file) =>
+        [
+          String(file._id),
+          {
+            id: String(file._id),
+            name: file.name,
+            mime: file.mime,
+            size: file.size,
+          },
+        ] as const,
+    ),
+  );
+
   const nextCursor =
     hasMore && page[0]?.createdAt ? page[0].createdAt.toISOString() : null;
 
@@ -144,6 +175,12 @@ export async function getSession(req: Request, res: Response): Promise<void> {
     messages: page.map((m) => ({
       id: String(m._id),
       role: m.role,
+      ...(m.role === "user" && {
+        attachments: (m.attachmentIds ?? []).flatMap((id) => {
+          const file = attachmentById.get(String(id));
+          return file ? [file] : [];
+        }),
+      }),
       blocks:
         m.role === "assistant"
           ? m.blocks.flatMap((block): typeof m.blocks => {
@@ -207,24 +244,15 @@ export async function deleteSession(
   if (!session) throw AppError.notFound();
 
   const files = await FileDocModel.find({ sessionId: session._id })
-    .select({ storage: 1 })
+    .select({ _id: 1 })
     .lean();
 
-  const storage = getStorage();
-  await Promise.all(
-    files.map((f) =>
-      storage.delete(f.storage.key).catch((err: unknown) => {
-        logger.warn(
-          { err, key: f.storage.key },
-          "r2 delete failed during session cleanup",
-        );
-      }),
-    ),
-  );
+  for (const file of files) {
+    await deleteFileDoc({ _id: file._id, userId: session.userId });
+  }
 
   await Promise.all([
     MessageModel.deleteMany({ sessionId: session._id }),
-    FileDocModel.deleteMany({ sessionId: session._id }),
     ChunkModel.deleteMany({ sessionId: session._id }),
     ToolRunModel.deleteMany({ sessionId: session._id }),
     TurnQuestionModel.deleteMany({ sessionId: session._id.toString() }),

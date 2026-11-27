@@ -7,6 +7,7 @@ import {
   getFileMeta,
   getFileUrl,
   downloadFile,
+  getOfficePreview,
   getFileContent,
   deleteFile,
 } from "../controllers/filesController.js";
@@ -19,5 +20,6 @@ filesRouter.post("/:id/complete", filesLimiter, completeUpload);
 filesRouter.get("/:id", getFileMeta);
 filesRouter.get("/:id/url", filesLimiter, getFileUrl);
 filesRouter.get("/:id/download", filesLimiter, downloadFile);
+filesRouter.get("/:id/office-preview.pdf", filesLimiter, getOfficePreview);
 filesRouter.get("/:id/content", filesLimiter, getFileContent);
 filesRouter.delete("/:id", deleteFile);

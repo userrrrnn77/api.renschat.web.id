@@ -1,11 +1,10 @@
 // src/controllers/filesController.ts
 import type { Request, Response } from "express";
 import { z } from "zod";
-import { Types } from "mongoose";
+import { Types, type HydratedDocument } from "mongoose";
 import { fileTypeFromBuffer } from "file-type";
-import { FileDocModel } from "../models/FileDoc.js";
+import { FileDocModel, type IFileDoc } from "../models/FileDoc.js";
 import { SessionModel } from "../models/Session.js";
-import { ChunkModel } from "../models/Chunk.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam as parseFileId } from "../utils/params.js";
@@ -13,6 +12,23 @@ import { getStorage, pickPrefix } from "../storage/index.js";
 import { env } from "../config/env.js";
 import { logger } from "../config/logger.js";
 import { enqueueIngestion } from "../services/ingest/index.js";
+import {
+  convertOfficeToPdf,
+  isOfficePreviewMime,
+} from "../services/office/pdfPreview.js";
+import {
+  commitReservation,
+  createUploadReservation,
+  releaseReservation,
+  releaseReservedBytes,
+  reserveQuota,
+} from "../services/uploads/quota.js";
+import {
+  acquireFileBlob,
+  digestObjectStream,
+  releaseFileBlob,
+} from "../services/uploads/dedup.js";
+import { deleteFileDoc } from "../services/uploads/delete.js";
 
 const PRESIGN_TTL_SEC = 600;
 const MAGIC_BYTES_LEN = 4100;
@@ -285,33 +301,58 @@ export async function presignUpload(
 
   const prefix = pickPrefix(body.mime);
   const storage = getStorage();
-  const presigned = await storage.presignPut(prefix, body.name, {
-    mime: body.mime,
-    expiresInSec: PRESIGN_TTL_SEC,
-  });
 
-  const doc = await FileDocModel.create({
-    userId,
-    sessionId: session._id,
-    origin: "upload",
-    name: body.name,
-    mime: body.mime,
-    size: body.size,
-    sha256: body.sha256 ?? "",
-    version: 1,
-    parentFileId: null,
-    storage: { driver: "r2", key: presigned.key },
-    status: "pending",
-    indexStatus: env.EMBEDDING_ENABLED ? "pending" : "disabled",
-  });
+  await reserveQuota(userId, body.size);
 
-  res.status(201).json({
-    fileId: doc._id.toString(),
-    key: presigned.key,
-    uploadUrl: presigned.url,
-    expiresAt: presigned.expiresAt,
-    requiredHeaders: { "Content-Type": body.mime },
-  });
+  let doc: HydratedDocument<IFileDoc> | null = null;
+  let reservationCreated = false;
+
+  try {
+    const presigned = await storage.presignPut(prefix, body.name, {
+      mime: body.mime,
+      expiresInSec: PRESIGN_TTL_SEC,
+    });
+
+    doc = (await FileDocModel.create({
+      userId,
+      sessionId: session._id,
+      origin: "upload",
+      name: body.name,
+      mime: body.mime,
+      size: body.size,
+      sha256: body.sha256 ?? "",
+      version: 1,
+      parentFileId: null,
+      storage: { driver: "r2", key: presigned.key },
+      status: "pending",
+      indexStatus: env.EMBEDDING_ENABLED ? "pending" : "disabled",
+    })) as HydratedDocument<IFileDoc>;
+
+    await createUploadReservation(doc._id, userId, body.size);
+    reservationCreated = true;
+
+    res.status(201).json({
+      fileId: doc._id.toString(),
+      key: presigned.key,
+      uploadUrl: presigned.url,
+      expiresAt: presigned.expiresAt,
+      requiredHeaders: { "Content-Type": body.mime },
+    });
+  } catch (err) {
+    if (doc) {
+      if (reservationCreated) {
+        await releaseReservation(doc._id, "presign_failed");
+      } else {
+        await releaseReservedBytes(userId, body.size);
+      }
+
+      await FileDocModel.deleteOne({ _id: doc._id });
+    } else {
+      await releaseReservedBytes(userId, body.size);
+    }
+
+    throw err;
+  }
 }
 
 export async function completeUpload(
@@ -323,83 +364,90 @@ export async function completeUpload(
 
   const doc = await FileDocModel.findOne({ _id: id, userId });
   if (!doc) throw AppError.notFound();
+
   if (doc.status !== "pending") {
-    throw AppError.conflict(`File is not pending (status: ${doc.status})`);
+    if (doc.status === "failed") {
+      throw AppError.conflict(`File is not pending (status: ${doc.status})`);
+    }
+
+    await commitReservation(doc._id);
+
+    // A previous complete may have saved FileDoc as "processing" and then
+    // crashed (or the worker was disabled) before enqueueIngestion ran.
+    // Re-schedule with the *same* fileId so the file reaches "ready" and the
+    // refreshed draft can send it. enqueueIngestion dedupes by fileId and
+    // runIngestBody short-circuits for ready/failed, so repeat calls are
+    // safe and do not double ingestion work.
+    if (doc.status === "processing") {
+      enqueueIngestion(doc._id.toString());
+    }
+
+    res.json({
+      id: doc._id.toString(),
+      name: doc.name,
+      mime: doc.mime,
+      size: doc.size,
+      status: doc.status,
+      indexStatus: doc.indexStatus ?? null,
+    });
+    return;
   }
 
   const storage = getStorage();
-  const markFailed = async (msg: string): Promise<void> => {
+  const maxBytes = env.MAX_UPLOAD_MB * 1024 * 1024;
+
+  const fail = async (
+    code: string,
+    status: number,
+    message: string,
+    deleteObject: boolean,
+  ): Promise<never> => {
     doc.status = "failed";
-    doc.error = msg;
+    doc.error = message;
     await doc.save();
+    await releaseReservation(doc._id, "complete_failed");
+
+    if (deleteObject) {
+      await storage.delete(doc.storage.key).catch(() => {});
+    }
+
+    throw new AppError(code, status, message);
   };
 
-  const head = await storage.head(doc.storage.key);
-  if (!head) {
-    await markFailed("Object not found in storage");
-    throw new AppError(
+  let digest: Awaited<ReturnType<typeof digestObjectStream>>;
+
+  try {
+    const stream = await storage.getStream(doc.storage.key);
+    digest = await digestObjectStream(stream, maxBytes, MAGIC_BYTES_LEN);
+  } catch (err) {
+    logger.error({ err, fileId: id }, "upload object read failed");
+    return fail(
       "UPLOAD_MISSING",
       404,
       "Uploaded object not found in storage",
+      false,
     );
   }
 
-  const maxBytes = env.MAX_UPLOAD_MB * 1024 * 1024;
-  let actualSize = head.size;
-
-  if (actualSize === 0 && doc.size > 0) {
-    // Periksa isi objek sebelum menolak upload berdasarkan stat() yang nol.
-    const stream = await storage.getStream(doc.storage.key);
-    const reader = stream.getReader();
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        actualSize += value.byteLength;
-        if (actualSize > maxBytes) {
-          await reader.cancel();
-          break;
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-
-    logger.warn(
-      {
-        fileId: id,
-        declaredSize: doc.size,
-        statSize: head.size,
-        bytesRead: actualSize,
-      },
-      "checked upload contents after storage reported zero bytes",
-    );
+  if (digest.exceededMax || digest.size > maxBytes) {
+    return fail("PAYLOAD_TOO_LARGE", 413, "Actual size exceeds limit", true);
   }
 
-  if (actualSize > maxBytes) {
-    await storage.delete(doc.storage.key).catch(() => {});
-    await markFailed(`Actual size exceeds ${maxBytes} bytes`);
-    throw new AppError("PAYLOAD_TOO_LARGE", 413, "Actual size exceeds limit");
-  }
-
-  if (actualSize !== doc.size) {
-    const message = `Size mismatch: declared ${doc.size}, actual ${actualSize}`;
-    await storage.delete(doc.storage.key).catch(() => {});
-    await markFailed(message);
-    throw new AppError("SIZE_MISMATCH", 415, message);
-  }
-
-  if (head.size !== doc.size) {
-    await storage.delete(doc.storage.key).catch(() => {});
-    await markFailed(
-      `Size mismatch: declared ${doc.size}, actual ${head.size}`,
-    );
-    throw new AppError(
+  if (digest.size !== doc.size) {
+    return fail(
       "SIZE_MISMATCH",
       415,
-      `Size mismatch: declared ${doc.size}, actual ${head.size}`,
+      `Size mismatch: declared ${doc.size}, actual ${digest.size}`,
+      true,
+    );
+  }
+
+  if (doc.sha256 && doc.sha256.toLowerCase() !== digest.sha256.toLowerCase()) {
+    return fail(
+      "HASH_MISMATCH",
+      415,
+      "Uploaded bytes do not match sha256",
+      true,
     );
   }
 
@@ -407,26 +455,51 @@ export async function completeUpload(
 
   try {
     basicMimeCheck(doc.name, doc.mime);
-    const bytes = await storage.readBytes(doc.storage.key, MAGIC_BYTES_LEN);
-    classification = await classifyUpload(bytes, doc.name, actualSize);
+    classification = await classifyUpload(digest.sample, doc.name, digest.size);
   } catch (err) {
     if (err instanceof AppError) {
-      await markFailed(err.message);
-      await storage.delete(doc.storage.key).catch(() => {});
-      throw err;
+      return fail(err.code, err.status, err.message, true);
     }
 
     logger.error({ err, fileId: id }, "upload verification failed");
-    await markFailed("Verification error");
-    throw new AppError("VERIFY_FAILED", 500, "File verification failed");
+    return fail("VERIFY_FAILED", 500, "File verification failed", true);
   }
 
-  doc.mime = classification.mime;
-  doc.status = classification.ingest ? "processing" : "ready";
-  doc.error = undefined;
-  doc.indexStatus =
-    classification.ingest && env.EMBEDDING_ENABLED ? "pending" : "disabled";
-  await doc.save();
+  let acquired: Awaited<ReturnType<typeof acquireFileBlob>> | null = null;
+
+  try {
+    acquired = await acquireFileBlob({
+      userId,
+      sha256: digest.sha256,
+      size: digest.size,
+      storage: { driver: doc.storage.driver, key: doc.storage.key },
+      newKey: doc.storage.key,
+    });
+
+    doc.storage.key = acquired.key;
+    doc.blobId = acquired.blobId;
+    doc.sha256 = digest.sha256;
+    doc.mime = classification.mime;
+    doc.status = classification.ingest ? "processing" : "ready";
+    doc.error = undefined;
+    doc.indexStatus =
+      classification.ingest && env.EMBEDDING_ENABLED ? "pending" : "disabled";
+    await doc.save();
+  } catch (err) {
+    if (acquired) {
+      await releaseFileBlob(acquired.blobId).catch(() => {});
+    }
+
+    logger.error({ err, fileId: id }, "upload finalization failed");
+    return fail(
+      "VERIFY_FAILED",
+      500,
+      "File verification failed",
+      acquired ? !acquired.deduped : true,
+    );
+  }
+
+  await commitReservation(doc._id);
 
   if (classification.ingest) {
     enqueueIngestion(doc._id.toString());
@@ -470,6 +543,18 @@ function asciiFallback(name: string): string {
   return name.replace(/[^\x20-\x7e]+/g, "_").replace(/["\\]/g, "_");
 }
 
+function setDownloadSecurityHeaders(res: Response, mime: string): void {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  if (mime.toLowerCase() === "image/svg+xml") {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    );
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  }
+}
+
 export async function downloadFile(req: Request, res: Response): Promise<void> {
   const id = parseFileId(req.params.id);
   const doc = await FileDocModel.findOne({
@@ -488,6 +573,7 @@ export async function downloadFile(req: Request, res: Response): Promise<void> {
   const encoded = encodeURIComponent(doc.name);
   const ascii = asciiFallback(doc.name);
 
+  setDownloadSecurityHeaders(res, doc.mime);
   res.setHeader("Content-Type", doc.mime);
   res.setHeader("Content-Length", doc.size.toString());
   res.setHeader(
@@ -509,6 +595,87 @@ export async function downloadFile(req: Request, res: Response): Promise<void> {
     logger.error({ err, fileId: doc._id.toString() }, "download stream error");
     if (!res.writableEnded) res.end();
   }
+}
+
+/**
+ * GET /api/files/:id/office-preview.pdf
+ * Konversi Word/PowerPoint ke PDF inline untuk viewer. Pemeriksaan akses,
+ * status, expiry, dan sumber byte mengikuti alur /download.
+ */
+export async function getOfficePreview(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const id = parseFileId(req.params.id);
+  const doc = await FileDocModel.findOne({
+    _id: id,
+    userId: getUserId(res),
+  }).lean();
+  if (!doc) throw AppError.notFound();
+  assertNotExpired(doc);
+  if (doc.status === "pending") {
+    throw new AppError("UPLOAD_INCOMPLETE", 425, "File not uploaded yet");
+  }
+  if (doc.status !== "ready") {
+    throw new AppError("FILE_NOT_READY", 409, "File is not ready");
+  }
+  if (!isOfficePreviewMime(doc.mime)) {
+    throw new AppError(
+      "UNSUPPORTED_MIME",
+      415,
+      "Preview not supported for this format",
+    );
+  }
+
+  const storage = getStorage();
+  const stream = await storage.getStream(doc.storage.key);
+  const reader = stream.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > 100 * 1024 * 1024) {
+        throw new AppError(
+          "FILE_TOO_LARGE",
+          413,
+          "File too large for office preview",
+        );
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  const pdf = await convertOfficeToPdf(
+    doc._id.toString(),
+    doc.version ?? 1,
+    doc.mime,
+    Buffer.concat(chunks),
+  );
+
+  const base = doc.name.replace(/\.[^.]+$/, "");
+  const outName = `${base}.pdf`;
+  const encoded = encodeURIComponent(outName);
+  const ascii = outName.replace(/[^\x20-\x7e]/g, "_");
+
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Length", pdf.length.toString());
+  res.setHeader(
+    "Content-Disposition",
+    `inline; filename="${ascii}"; filename*=UTF-8''${encoded}`,
+  );
+  res.setHeader("Cache-Control", "private, max-age=60");
+  res.end(pdf);
 }
 
 /**
@@ -596,23 +763,12 @@ export async function getFileContent(
  */
 export async function deleteFile(req: Request, res: Response): Promise<void> {
   const id = parseFileId(req.params.id);
-  const doc = await FileDocModel.findOne({
-    _id: id,
+  const doc = await deleteFileDoc({
+    _id: new Types.ObjectId(id),
     userId: getUserId(res),
-  }).lean();
+  });
+
   if (!doc) throw AppError.notFound();
-
-  await FileDocModel.deleteOne({ _id: doc._id });
-  await ChunkModel.deleteMany({ fileId: doc._id });
-
-  try {
-    await getStorage().delete(doc.storage.key);
-  } catch (err) {
-    logger.warn(
-      { err, key: doc.storage.key, fileId: doc._id.toString() },
-      "r2 delete failed; file doc + chunks already removed",
-    );
-  }
 
   res.status(204).end();
 }

@@ -1,5 +1,6 @@
 // src/services/ingest/extractors/office.ts
 
+import { env } from "../../../config/env.js";
 import mammoth from 'mammoth';
 import TurndownService from 'turndown';
 import ExcelJS from 'exceljs';
@@ -11,29 +12,13 @@ export interface OfficeExtract {
   text: string;
   pages?: number;
   sheets?: number;
+  truncated?: boolean;
 }
 
 const turndown = new TurndownService({
   headingStyle: 'atx',
   codeBlockStyle: 'fenced',
 });
-
-function toMarkdownTable(
-  headers: string[],
-  rows: Array<Record<string, unknown>>,
-): string {
-  if (headers.length === 0) return '';
-  const esc = (v: unknown): string =>
-    v === null || v === undefined
-      ? ''
-      : String(v).replace(/\|/g, '\\|').replace(/\n+/g, ' ');
-  const head = `| ${headers.map(esc).join(' | ')} |`;
-  const sep = `| ${headers.map(() => '---').join(' | ')} |`;
-  const body = rows
-    .map((r) => `| ${headers.map((h) => esc(r[h])).join(' | ')} |`)
-    .join('\n');
-  return `${head}\n${sep}\n${body}`;
-}
 
 // ─── DOCX ──────────────────────────────────────────────────────────────────
 
@@ -45,43 +30,28 @@ export async function extractDocx(buf: Buffer): Promise<OfficeExtract> {
 
 // ─── XLSX ──────────────────────────────────────────────────────────────────
 
-const XLSX_MAX_INLINE_ROWS = 200;
-
 export async function extractXlsx(buf: Buffer): Promise<OfficeExtract> {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buf as unknown as ExcelJS.Buffer);
-
   const parts: string[] = [];
-  let sheetCount = 0;
-
-  wb.eachSheet((sheet) => {
-    sheetCount++;
-    const headers: string[] = [];
-    const rows: Array<Record<string, unknown>> = [];
-
-    sheet.eachRow((row, rowNumber) => {
-      if (rowNumber === 1) {
-        row.eachCell((cell, colNumber) => {
-          headers[colNumber - 1] =
-            cell.value === null || cell.value === undefined
-              ? `col${colNumber}`
-              : String(cell.value);
-        });
-        return;
-      }
-      if (rows.length >= XLSX_MAX_INLINE_ROWS) return;
-      const rec: Record<string, unknown> = {};
-      row.eachCell((cell, colNumber) => {
-        const key = headers[colNumber - 1] ?? `col${colNumber}`;
-        rec[key] = cell.value;
-      });
-      rows.push(rec);
+  let chars = 0;
+  let truncated = false;
+  wb.eachSheet(sheet => {
+    if (truncated) return;
+    const heading = `### Sheet: ${sheet.name}`;
+    parts.push(heading);
+    chars += heading.length + 1;
+    sheet.eachRow(row => {
+      if (truncated) return;
+      const cells: string[] = [];
+      row.eachCell(cell => cells.push(`${cell.address}=${cell.text}`));
+      const line = cells.join(" | ");
+      if (chars + line.length + 1 > env.MAX_DOC_CHARS) { truncated = true; return; }
+      parts.push(line);
+      chars += line.length + 1;
     });
-
-    parts.push(`### Sheet: ${sheet.name}\n\n${toMarkdownTable(headers, rows)}`);
   });
-
-  return { kind: 'xlsx', text: parts.join('\n\n'), sheets: sheetCount };
+  return { kind: "xlsx", text: parts.join("\n"), sheets: wb.worksheets.length, truncated };
 }
 
 // ─── XLS (legacy) ─────────────────────────────────────────────────────────
@@ -109,15 +79,11 @@ export function extractCsv(buf: Buffer): OfficeExtract {
 // ─── PPTX / ODT / ODP / RTF via officeparser ──────────────────────────────
 
 export async function extractOfficeText(buf: Buffer): Promise<OfficeExtract> {
-  // Dynamic import: officeparser versi beda-beda API-nya.
-  const mod = (await import('officeparser')) as unknown as {
-    parseOfficeAsync?: (b: Buffer) => Promise<string>;
-    parseOffice?: (b: Buffer) => Promise<string> | string;
-    default?: (b: Buffer) => Promise<string> | string;
-  };
-  const fn = mod.parseOfficeAsync ?? mod.parseOffice ?? mod.default;
-  if (!fn) throw new Error('officeparser API not found');
-  const result = await fn(buf);
-  const text = typeof result === 'string' ? result : String(result);
-  return { kind: 'office', text };
+  const { OfficeParser } = await import("officeparser");
+  const ast = await OfficeParser.parseOffice(buf);
+  const slides = ast.content.filter(node => node.type === "slide");
+  const text = slides.length
+    ? slides.map((slide, i) => `## Slide ${i + 1}\n\n${slide.text ?? ""}`).join("\n\n")
+    : String((await ast.to("text")).value);
+  return { kind: "office", text };
 }

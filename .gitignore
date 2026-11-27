@@ -30,4 +30,5 @@ logs
 # IDE & OS specific
 .idea
 .DS_Store
-Thumbs.db
+Thumbs.dbtests/
+scripts/

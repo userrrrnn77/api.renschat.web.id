@@ -7,7 +7,7 @@ import {
   getPreferences,
   updatePreferences,
 } from "../controllers/preferencesController.js";
-import { getUsage } from "../controllers/usageController.js";
+import { getCostUsage, getUsage } from "../controllers/usageController.js";
 import { claimDonationLimiter } from "../middleware/rateLimit.js";
 import { z } from "zod";
 import { getUserId } from "../middleware/auth.js";
@@ -67,3 +67,4 @@ meRouter.get("/entitlements", getEntitlements);
 meRouter.get("/preferences", getPreferences);
 meRouter.put("/preferences", updatePreferences);
 meRouter.get("/usage", getUsage);
+meRouter.get("/usage/cost", getCostUsage);

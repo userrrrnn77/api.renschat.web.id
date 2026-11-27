@@ -3,6 +3,7 @@ import type { Block } from "../blocks/schemas.js";
 import type { ChatMessage } from "../llm/nvidiaClient.js";
 import { env } from "../../config/env.js";
 import { buildSystemPrompt } from "./systemPrompt.js";
+import { buildMemoryBlock, selectNotes } from "./userMemory.js";
 import {
   detectStyle,
   detectExplicitStyleHint,
@@ -14,7 +15,60 @@ import { ChunkModel } from "../../models/Chunk.js";
 import { FileDocModel } from "../../models/FileDoc.js";
 import type { GenerationPlan } from "../generation/plan.js";
 
-export function estimateTokens(s: string): number {
+/**
+ * Phase 5 — estimator token dengan kalibrasi per kelas konten.
+ *
+ * Divisor terukur terhadap sampel lokal (lihat scripts/tokenEstimateBenchmark.ts
+ * untuk fixture + laporan galat). Nilai dipilih konservatif (over-estimate)
+ * agar `HISTORY_TOKEN_BUDGET`/`TURN_CONTEXT_TOKEN_TARGET` tetap aman
+ * ketika model tokenizer sedikit lebih efisien.
+ *
+ * Perubahan formula TIDAK memutasi baris `tokenEstimate` lama: row tanpa
+ * `tokenEstimateVersion` diperlakukan sebagai `legacy` dan nilainya
+ * dipertahankan oleh summarizer.
+ */
+export type EstimateKind = "text" | "code" | "json";
+
+export const TOKEN_ESTIMATOR_VERSION = "v2";
+
+const CALIBRATION: Record<EstimateKind, number> = {
+  text: 3.5, // prosa ID/EN (campur formal + informal)
+  code: 3.0, // TypeScript / JavaScript / Python-like
+  json: 2.7, // JSON structured (banyak `:` `,` `"` `{}` `[]`)
+};
+
+export function detectEstimateKind(s: string): EstimateKind {
+  const trimmed = s.trim();
+  if (!trimmed) return "text";
+
+  const startsBrace = trimmed.startsWith("{") && trimmed.endsWith("}");
+  const startsBracket = trimmed.startsWith("[") && trimmed.endsWith("]");
+  if (startsBrace || startsBracket) {
+    const head = trimmed.slice(0, 240);
+    const structural = (head.match(/[:{}[\],"]/g) ?? []).length;
+    if (structural >= Math.max(4, head.length * 0.1)) return "json";
+  }
+
+  const codeMarker =
+    /(?:^|\n)\s*(?:import|export|function|const|let|var|class|interface|type|def |fn |pub fn |#include|package |from )/m;
+  if (codeMarker.test(s)) return "code";
+  const punct = (s.match(/[{}();=\[\]<>]/g) ?? []).length;
+  if (punct / Math.max(1, s.length) > 0.06) return "code";
+
+  return "text";
+}
+
+export function estimateTokens(s: string, kind?: EstimateKind): number {
+  if (!s) return 0;
+  const k = kind ?? detectEstimateKind(s);
+  return Math.max(1, Math.ceil(s.length / CALIBRATION[k]));
+}
+
+/**
+ * Kompatibilitas angka lama (dipakai benchmark untuk pelaporan sebelum).
+ * JANGAN dijadikan default lagi.
+ */
+export function estimateTokensLegacy(s: string): number {
   return Math.ceil(s.length / 3.5);
 }
 
@@ -171,6 +225,7 @@ export interface ContextMessage {
   _id: unknown;
   role: "user" | "assistant" | "tool";
   blocks: Block[];
+  attachmentIds?: unknown[];
   status: "streaming" | "done" | "aborted" | "error";
   llm?: {
     toolCallId?: string;
@@ -180,7 +235,19 @@ export interface ContextMessage {
 }
 
 export interface ContextUser {
-  savedNotes?: Array<{ topic: string; text: string }>;
+  savedNotes?: Array<{ topic: string; text: string; expiresAt?: Date | null }>;
+  memoryNotes?: Array<{
+    id: string;
+    topic: string;
+    text: string;
+    scope: "user" | "session";
+    sessionId?: unknown;
+    source: "user" | "system";
+    version: number;
+    createdAt: Date;
+    updatedAt: Date;
+    expiresAt?: Date | null;
+  }>;
   timezone: string;
   personality?: {
     mode: "auto" | "serious" | "casual" | "playful";
@@ -218,12 +285,27 @@ export interface BuildContextResult {
   tokenEstimate: number;
   /** Attachment IDs yang berhasil di-inline via <attachment>. */
   inlinedFileIds: string[];
+  /** Phase 5: true bila tokenEstimate melebihi TURN_CONTEXT_TOKEN_TARGET. */
+  overBudget: boolean;
+  /** Fase 2: metadata rujukan follow-up pendek yang dipakai. */
+  reference?: {
+    messageId: string;
+    attachmentCount: number;
+    reason: string;
+  };
 }
 
 function buildFilesManifest(files: ContextFileDoc[]): string {
   const lines = files.map((f) => {
     const kind = f.mime.split("/")[0] ?? "file";
-    const summary = f.summaryLine ? ` | ${f.summaryLine}` : "";
+    const recoverable =
+      /\.pptx$/i.test(f.name) &&
+      f.summaryLine?.includes("Text extraction failed.");
+    const summary = recoverable
+      ? " | Baca PPTX asli dengan read_attachment(fileId) sebelum membandingkan slide."
+      : f.summaryLine
+        ? ` | ${f.summaryLine}`
+        : "";
     return `${String(f._id)} | ${f.name} | ${kind} | ${f.status} | v${f.version}${summary}`;
   });
   return `<files_manifest>
@@ -232,7 +314,10 @@ ${lines.join("\n")}
 </files_manifest>`;
 }
 
-async function attachmentContent(fileId: string): Promise<string | null> {
+async function attachmentContent(
+  fileId: string,
+  budgetChars: number,
+): Promise<string | null> {
   const doc = await FileDocModel.findById(fileId).lean();
   if (!doc || doc.status !== "ready") return null;
 
@@ -247,15 +332,15 @@ async function attachmentContent(fileId: string): Promise<string | null> {
   const full = chunks.map((c) => c.text).join("");
   if (!full) return null;
 
-  const budgetChars = env.ATTACH_INLINE_TOKEN_BUDGET * 3.5;
   if (full.length <= budgetChars) return full;
 
   const head = full.slice(0, Math.floor(budgetChars * 0.6));
   const headings = full
     .split("\n")
-    .filter((l) => /^#{1,6}\s/.test(l))
+    .filter((l) => /^#{1,6}\s|^--- \.\/.+ ---$/.test(l))
     .slice(0, 30)
-    .join("\n");
+    .join("\n")
+    .slice(0, Math.floor(budgetChars * 0.3));
   const note =
     `\n\n[...dokumen dipotong, total ${full.length} karakter. Gunakan read_attachment (fileId="${String(doc._id)}") untuk baca bagian lain atau search_attachment untuk mencari.]` +
     (headings ? `\n\nHeading:\n${headings}` : "");
@@ -267,10 +352,13 @@ async function buildAttachmentBlock(
 ): Promise<{ block: string; inlinedIds: string[] }> {
   const parts: string[] = [];
   const inlinedIds: string[] = [];
+  const budget = Math.floor(
+    (env.ATTACH_INLINE_TOKEN_BUDGET * 3.5) / Math.max(1, fileIds.length),
+  );
   for (const id of fileIds) {
     const doc = await FileDocModel.findById(id).lean();
     if (!doc) continue;
-    const content = await attachmentContent(id);
+    const content = await attachmentContent(id, budget);
     if (content === null) continue;
     const kind = doc.mime.split("/")[0] ?? "file";
     parts.push(
@@ -367,7 +455,136 @@ function buildUserStyleBlock(
 function messageToChatMessage(m: ContextMessage): ChatMessage | null {
   if (m.role === "tool") return null;
   if (m.status === "streaming") return null;
+  if (
+    m.role === "assistant" &&
+    (m.status === "error" || m.status === "aborted")
+  )
+    return null;
   return { role: m.role, content: blocksToText(m.blocks) };
+}
+
+type ContextPair = { user: ContextMessage; assistant?: ContextMessage };
+
+function groupHistoryIntoPairs(history: ContextMessage[]): ContextPair[] {
+  const usable = history.filter((m) => messageToChatMessage(m) !== null);
+  const pairs: ContextPair[] = [];
+  let i = 0;
+  while (i < usable.length) {
+    const m = usable[i];
+    if (m.role === "user") {
+      const next = usable[i + 1];
+      if (next && next.role === "assistant") {
+        pairs.push({ user: m, assistant: next });
+        i += 2;
+      } else {
+        pairs.push({ user: m });
+        i++;
+      }
+    } else {
+      i++;
+    }
+  }
+  return pairs;
+}
+
+function truncateForBudget(text: string, maxTokens: number): string | null {
+  if (maxTokens <= 0) return null;
+  const maxChars = Math.floor(maxTokens * 3.5);
+  if (maxChars <= 0) return null;
+  if (text.length <= maxChars) return text;
+  const marker = "\n[…dipotong]";
+  const headLen = maxChars - marker.length;
+  if (headLen <= 0) return null;
+  return `${text.slice(0, headLen)}${marker}`;
+}
+
+function isShortFollowUp(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 48) return false;
+
+  const normalized = trimmed
+    .replace(/[?!.,]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+
+  const denied = [
+    "topik baru",
+    "ganti topik",
+    "lupakan",
+    "forget",
+    "new question",
+    "pertanyaan baru",
+    "beda topik",
+    "sekarang",
+  ];
+  if (denied.some((keyword) => normalized.includes(keyword))) return false;
+
+  const exact = new Set([
+    "ha",
+    "hah",
+    "apa",
+    "maksudnya",
+    "itu",
+    "yang tadi",
+    "lanjut",
+    "terus",
+    "kok",
+    "gimana",
+    "kenapa",
+    "eh",
+    "jadi",
+    "maksud lo",
+    "maksud kamu",
+    "yang mana",
+  ]);
+  if (exact.has(normalized)) return true;
+
+  return (
+    normalized.length <= 16 &&
+    /^(ha+|hah+|apa|itu|lanjut|terus|kok|gimana|kenapa|eh|jadi)\b/.test(
+      normalized,
+    )
+  );
+}
+
+function resolveFollowUpReference(
+  history: ContextMessage[],
+  currentUserText: string,
+): {
+  messageId: string;
+  userText: string;
+  assistantText: string;
+  attachmentIds: string[];
+  reason: string;
+} | null {
+  if (!isShortFollowUp(currentUserText)) return null;
+
+  const pairs = groupHistoryIntoPairs(history);
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const pair = pairs[i];
+    if (!pair.assistant || pair.assistant.status !== "done") continue;
+
+    const userMessage = messageToChatMessage(pair.user);
+    const assistantMessage = messageToChatMessage(pair.assistant);
+    if (!userMessage || !assistantMessage) continue;
+
+    const attachmentIds = Array.isArray(pair.user.attachmentIds)
+      ? pair.user.attachmentIds
+          .map((id) => String(id))
+          .filter((id) => /^[a-f0-9]{24}$/i.test(id))
+      : [];
+
+    return {
+      messageId: String(pair.user._id),
+      userText: userMessage.content as string,
+      assistantText: assistantMessage.content as string,
+      attachmentIds: [...new Set(attachmentIds)],
+      reason: "short_follow_up_last_valid_pair",
+    };
+  }
+
+  return null;
 }
 
 export async function buildContext(
@@ -412,9 +629,43 @@ export async function buildContext(
     });
   }
 
+  const reference = resolveFollowUpReference(
+    input.history,
+    input.currentUserText,
+  );
+
+  if (reference) {
+    const userSnippet = truncateForBudget(reference.userText, 180);
+    const assistantSnippet = truncateForBudget(
+      reference.assistantText,
+      500,
+    );
+    systemMessages.push({
+      role: "system",
+      content: [
+        "Rujukan percakapan terakhir untuk follow-up pendek (bukan pesan aktif):",
+        `ID pesan rujukan: ${reference.messageId}`,
+        `Lampiran pesan rujukan: ${
+          reference.attachmentIds.length > 0
+            ? reference.attachmentIds.join(", ")
+            : "tidak ada"
+        }`,
+        `User sebelumnya: ${userSnippet ?? ""}`,
+        `Assistant sebelumnya: ${assistantSnippet ?? ""}`,
+      ].join("\n"),
+    });
+  }
+
+  const mergedAttachmentIds = [
+    ...new Set([
+      ...input.attachmentIds,
+      ...(reference?.attachmentIds ?? []),
+    ]),
+  ];
+
   const inlinedFileIds: string[] = [];
-  if (input.attachmentIds.length > 0) {
-    const att = await buildAttachmentBlock(input.attachmentIds);
+  if (mergedAttachmentIds.length > 0) {
+    const att = await buildAttachmentBlock(mergedAttachmentIds);
     if (att.block) {
       systemMessages.push({
         role: "system",
@@ -424,15 +675,17 @@ export async function buildContext(
     inlinedFileIds.push(...att.inlinedIds);
   }
 
-  const savedMemory: ChatMessage[] = input.user.savedNotes?.length
-    ? [
-        {
-          role: "user",
-          content:
-            "Catatan tersimpan saya (data konteks): " +
-            JSON.stringify(input.user.savedNotes),
-        },
-      ]
+  const selectedNotes = selectNotes(
+    input.user.memoryNotes ?? input.user.savedNotes ?? [],
+    input.currentUserText,
+    {
+      maxNotes: 6,
+      maxChars: Math.floor(env.ATTACH_INLINE_TOKEN_BUDGET * 1.25),
+    },
+  );
+  const memoryBlock = buildMemoryBlock(selectedNotes);
+  const savedMemory: ChatMessage[] = memoryBlock
+    ? [{ role: "system", content: memoryBlock }]
     : [];
   const requiredText = [
     ...savedMemory,
@@ -451,13 +704,75 @@ export async function buildContext(
   );
 
   const kept: ChatMessage[] = [];
-  for (let i = input.history.length - 1; i >= 0; i--) {
-    const cm = messageToChatMessage(input.history[i]);
-    if (!cm) continue;
-    const t = estimateTokens(cm.content as string);
-    if (t > remaining) break;
-    kept.unshift(cm);
-    remaining -= t;
+  const pairs = groupHistoryIntoPairs(input.history);
+
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const pair = pairs[i];
+    const uMsg = messageToChatMessage(pair.user);
+    const aMsg = pair.assistant ? messageToChatMessage(pair.assistant) : null;
+
+    const uTokens = uMsg ? estimateTokens(uMsg.content as string) : 0;
+    const aTokens = aMsg ? estimateTokens(aMsg.content as string) : 0;
+    const pairTokens = uTokens + aTokens;
+
+    if (pairTokens === 0) continue;
+
+    if (pairTokens <= remaining) {
+      if (aMsg) kept.unshift(aMsg);
+      if (uMsg) kept.unshift(uMsg);
+      remaining -= pairTokens;
+      continue;
+    }
+
+    if (remaining <= 0) break;
+
+    const hasOlderPairs = i > 0;
+    const pairBudget = hasOlderPairs
+      ? Math.max(1, Math.floor(remaining * 0.5))
+      : remaining;
+
+    let pairRemaining = pairBudget;
+    const toPrepend: ChatMessage[] = [];
+
+    if (uMsg && uTokens > 0) {
+      if (uTokens <= pairRemaining) {
+        toPrepend.push(uMsg);
+        pairRemaining -= uTokens;
+      } else {
+        const truncated = truncateForBudget(
+          uMsg.content as string,
+          pairRemaining,
+        );
+        if (truncated) {
+          toPrepend.push({ role: uMsg.role, content: truncated });
+          pairRemaining -= estimateTokens(truncated);
+        }
+      }
+    }
+
+    const userIncluded = toPrepend.length > 0;
+    if (userIncluded && aMsg && pairRemaining > 0) {
+      const truncated = truncateForBudget(
+        aMsg.content as string,
+        pairRemaining,
+      );
+      if (truncated) {
+        toPrepend.push({ role: aMsg.role, content: truncated });
+      }
+    }
+
+    if (toPrepend.length === 0) break;
+
+    const consumed = toPrepend.reduce(
+      (sum, m) =>
+        sum + (typeof m.content === "string" ? estimateTokens(m.content) : 0),
+      0,
+    );
+    remaining -= consumed;
+
+    for (let j = toPrepend.length - 1; j >= 0; j--) {
+      kept.unshift(toPrepend[j]);
+    }
   }
 
   const now = new Date().toLocaleString("id-ID", {
@@ -488,5 +803,19 @@ export async function buildContext(
     0,
   );
 
-  return { messages, tokenEstimate: total, inlinedFileIds };
+  return {
+    messages,
+    tokenEstimate: total,
+    overBudget: total > env.TURN_CONTEXT_TOKEN_TARGET,
+    inlinedFileIds,
+    ...(reference
+      ? {
+          reference: {
+            messageId: reference.messageId,
+            attachmentCount: reference.attachmentIds.length,
+            reason: reference.reason,
+          },
+        }
+      : {}),
+  };
 }

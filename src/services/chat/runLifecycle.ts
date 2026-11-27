@@ -6,6 +6,7 @@ import { MessageModel } from "../../models/Message.js";
 import { TurnQuestionModel } from "../../models/TurnQuestion.js";
 import { AppError } from "../../middleware/error.js";
 import { logger } from "../../config/logger.js";
+import type { TurnSlotHandle } from "./turnSlots.js";
 
 export function runKey(user: unknown, session: unknown, request: string) {
   return [user, session, request.toLowerCase()].join(":");
@@ -35,6 +36,7 @@ export async function executeOwned<
   key: string,
   ac: AbortController,
   execute: () => Promise<T>,
+  slot?: TurnSlotHandle,
 ): Promise<T | null> {
   const owner = randomUUID();
   const start = transition("running");
@@ -66,6 +68,13 @@ export async function executeOwned<
       if (active) ac.abort();
       logger.warn({ owner }, "run heartbeat unavailable");
     }
+    if (slot) {
+      try {
+        await slot.renew();
+      } catch (err) {
+        logger.warn({ err }, "slot renew failed during turn");
+      }
+    }
   };
   const timer = setInterval(() => {
     if (!heartbeat)
@@ -84,6 +93,11 @@ export async function executeOwned<
     clearInterval(timer);
     clearTimeout(deadline);
     await heartbeat;
+    if (slot) {
+      await slot.release().catch((err) => {
+        logger.warn({ err }, "slot release failed");
+      });
+    }
     // A completed result remains completed if cancellation arrived too late.
     await TurnReceiptModel.updateOne(
       { _id: key, owner, state: { $in: ["running", "stopping"] } },

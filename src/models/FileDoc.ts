@@ -56,6 +56,7 @@ export interface IFileDoc {
   appearance?: FileAppearance;
   version: number;
   parentFileId?: Types.ObjectId | null;
+  blobId?: Types.ObjectId | null;
   storage: IFileDocStorage;
   status: FileStatus;
   indexStatus?: FileIndexStatus;
@@ -73,6 +74,15 @@ export interface IFileDoc {
   expired?: boolean;
   /** Media generated saja: TTL metadata 7 hari setelah expired (§10.2). */
   purgeAt?: Date;
+  // Phase 12: local worker leases (ingest / embedding).
+  ingestLeaseOwner?: string | null;
+  ingestLeaseUntil?: Date | null;
+  ingestHeartbeatAt?: Date | null;
+  ingestAttempts?: number;
+  embedLeaseOwner?: string | null;
+  embedLeaseUntil?: Date | null;
+  embedHeartbeatAt?: Date | null;
+  embedAttempts?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -144,6 +154,7 @@ const fileDocSchema = new Schema<IFileDoc>(
     },
     version: { type: Number, default: 1 },
     parentFileId: { type: Types.ObjectId, ref: "FileDoc", default: null },
+    blobId: { type: Types.ObjectId, ref: "FileBlob", default: null },
     storage: { type: storageSchema, required: true },
     status: {
       type: String,
@@ -168,6 +179,14 @@ const fileDocSchema = new Schema<IFileDoc>(
     expiresAt: { type: Date, default: undefined },
     expired: { type: Boolean, default: undefined },
     purgeAt: { type: Date, default: undefined },
+    ingestLeaseOwner: { type: String, default: null },
+    ingestLeaseUntil: { type: Date, default: null },
+    ingestHeartbeatAt: { type: Date, default: null },
+    ingestAttempts: { type: Number, default: 0, min: 0 },
+    embedLeaseOwner: { type: String, default: null },
+    embedLeaseUntil: { type: Date, default: null },
+    embedHeartbeatAt: { type: Date, default: null },
+    embedAttempts: { type: Number, default: 0, min: 0 },
   },
   { timestamps: true },
 );
@@ -179,6 +198,14 @@ fileDocSchema.index({ expiresAt: 1, status: 1 });
 // TTL metadata media: hapus dokumen 7 hari setelah purgeAt (§10.2 lapis 3).
 // Dokumen tanpa purgeAt (semua file non-media) tidak pernah dihapus TTL.
 fileDocSchema.index({ purgeAt: 1 }, { expireAfterSeconds: 0 });
+// Phase 12: worker claim scans.
+fileDocSchema.index({ status: 1, ingestLeaseUntil: 1, createdAt: 1 });
+fileDocSchema.index({
+  status: 1,
+  indexStatus: 1,
+  embedLeaseUntil: 1,
+  createdAt: 1,
+});
 
 export const FileDocModel: Model<IFileDoc> =
   (mongoose.models.FileDoc as Model<IFileDoc>) ??

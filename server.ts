@@ -31,21 +31,21 @@ async function bootstrap(): Promise<void> {
   // cron eksternal.
   if (env.ENABLE_IN_PROCESS_SCHEDULER) {
     startCleanup();
-    startJobRecoveryScheduler();
+    if (!env.WORKER_ENABLED) {
+      startJobRecoveryScheduler();
+    }
   }
 
-  // Recover state from a previous crash — selalu dijalankan sekali saat
-  // boot, terlepas dari flag scheduler.
-  //   1. Files stuck at status="processing" (extraction mid-flight)
-  //   2. Files with indexStatus="pending"/"indexing" (embedding mid-flight)
-  //   3. GenerationJob queued/running yang lebih tua dari JOB_STALE_MS
-  //      (§12.2) — mark failed + refund kredit.
-  await resumePendingIngestion();
-  await resumePendingEmbeddings();
-  try {
-    await recoverStaleJobs();
-  } catch (err) {
-    logger.warn({ err }, "recoverStaleJobs failed");
+  // Phase 12: when WORKER_ENABLED, the worker owns crash recovery +
+  // resume. API only enqueues/persists state and serves light chat.
+  if (!env.WORKER_ENABLED) {
+    await resumePendingIngestion();
+    await resumePendingEmbeddings();
+    try {
+      await recoverStaleJobs();
+    } catch (err) {
+      logger.warn({ err }, "recoverStaleJobs failed");
+    }
   }
 
   const app = buildApp();
@@ -55,6 +55,7 @@ async function bootstrap(): Promise<void> {
         port: env.PORT,
         env: env.NODE_ENV,
         inProcessScheduler: env.ENABLE_IN_PROCESS_SCHEDULER,
+        workerEnabled: env.WORKER_ENABLED,
       },
       "server listening",
     );

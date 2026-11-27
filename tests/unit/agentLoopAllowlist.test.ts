@@ -52,7 +52,7 @@ const tool: ToolDef = {
 interface ToolEndCall {
   callId: string;
   ok: boolean;
-  summary: string;
+  errorCode: string | undefined;
 }
 
 interface DriveResult {
@@ -66,7 +66,11 @@ async function drive(allowed: ReadonlySet<string>): Promise<DriveResult> {
 
   const result = await runAgent({
     messages: [{ role: "user", content: "hi" }],
-    tools: [],
+    tools: [{
+      type: "function",
+      function: { name: TEST_TOOL, description: "test", parameters: { type: "object", properties: {} } },
+    }],
+    resolveMediaAspect: async () => "16:9",
     userId: new Types.ObjectId(),
     sessionId: new Types.ObjectId(),
     messageId: new Types.ObjectId(),
@@ -77,8 +81,8 @@ async function drive(allowed: ReadonlySet<string>): Promise<DriveResult> {
     sseSend: () => {},
     callbacks: {
       onToolStart: () => {},
-      onToolEnd: (callId, ok, summary) => {
-        toolEndCalls.push({ callId, ok, summary });
+      onToolEnd: (callId, ok, _summary, errorCode) => {
+        toolEndCalls.push({ callId, ok, errorCode });
       },
     },
     signal: new AbortController().signal,
@@ -89,6 +93,7 @@ async function drive(allowed: ReadonlySet<string>): Promise<DriveResult> {
       videoAspect: "16:9",
       videoEngine: "python",
       allowedMediaTools: allowed,
+      referenceImageIds: [],
     },
   });
 
@@ -121,12 +126,11 @@ describe("agentLoop TOOL_NOT_ALLOWED guard", () => {
     expect(accumulated[0].name).toBe(TEST_TOOL);
     expect(accumulated[0].id).toBe("call1");
 
-    // Guard surfaces through onToolEnd with ok=false + TOOL_NOT_ALLOWED
-    // in the summary (errorResult's content carries the code as `error`).
+    // The callback reports a structured error code separately from the UI summary.
     expect(toolEndCalls).toHaveLength(1);
     expect(toolEndCalls[0].callId).toBe("call1");
     expect(toolEndCalls[0].ok).toBe(false);
-    expect(toolEndCalls[0].summary).toContain("TOOL_NOT_ALLOWED");
+    expect(toolEndCalls[0].errorCode).toBe("TOOL_NOT_ALLOWED");
   });
 
   test("media tool inside allowlist IS executed (positive control)", async () => {

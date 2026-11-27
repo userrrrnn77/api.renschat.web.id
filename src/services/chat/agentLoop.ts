@@ -40,7 +40,12 @@ import { plannedName } from "./filePlan.js";
 
 export interface AgentCallbacks {
   onToolStart: (callId: string, name: string) => void;
-  onToolEnd: (callId: string, ok: boolean, summary: string) => void;
+  onToolEnd: (
+    callId: string,
+    ok: boolean,
+    summary: string,
+    errorCode?: string,
+  ) => void;
 }
 
 export interface AgentInput {
@@ -88,6 +93,8 @@ interface PartialToolCall {
 
 const MAX_ITER = env.MAX_TOOL_ITERATIONS;
 const MAX_ARG_REPAIR = 2;
+const CHARS_PER_TOKEN_ESTIMATE = 4;
+const SYNTHESIS_RESERVE_TOKENS = 1024;
 
 function accumulate(
   acc: Map<number, PartialToolCall>,
@@ -265,6 +272,8 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
   let truncated = false;
   let endTurnByChoices = false;
   let natural = false;
+  let hadSuccessfulTool = false;
+  let forcedSynthesis = false;
 
   const workingMessages: ChatMessage[] = [...input.messages];
   let currentTools = input.fileAction
@@ -299,6 +308,27 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     const iterationLimit = Math.min(input.maxTokens, remainingOutput);
     let reportedCompletion: number | undefined;
+
+    if (
+      !forcedSynthesis &&
+      !input.fileAction &&
+      !input.terminalIntent &&
+      iter > 0 &&
+      hadSuccessfulTool
+    ) {
+      const lastIter = iter + 1 >= MAX_ITER;
+      const lowBudget =
+        remainingOutput <= SYNTHESIS_RESERVE_TOKENS + input.maxTokens;
+      if (lastIter || lowBudget) {
+        forcedSynthesis = true;
+        currentTools = [];
+        workingMessages.push({
+          role: "system",
+          content:
+            "You have gathered enough information. Provide your final answer now without calling any tools. If you cannot fully answer, explain what you found and what is still missing.",
+        });
+      }
+    }
 
     const terminalFirstStep = iter === 0 && Boolean(input.terminalIntent);
     const requiredTool =
@@ -390,6 +420,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     let iterError: string | undefined;
     let iterErrorCode: string | undefined;
     let iterContent = "";
+    let iterOutputChars = 0;
     let firstContentOrToolSeen = false;
     let iterFinishReason: string | null = null;
 
@@ -417,6 +448,20 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         if (input.signal.aborted) {
           aborted = true;
           break;
+        }
+
+        if (chunk.thinking) {
+          iterOutputChars += chunk.thinking.length;
+        }
+        if (chunk.content) {
+          iterOutputChars += chunk.content.length;
+        }
+        if (chunk.toolCalls) {
+          for (const tc of chunk.toolCalls) {
+            if (tc.function?.name) iterOutputChars += tc.function.name.length;
+            if (tc.function?.arguments)
+              iterOutputChars += tc.function.arguments.length;
+          }
         }
 
         if (chunk.thinking && !input.fileAction && !firstContentOrToolSeen) {
@@ -477,11 +522,31 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     }
     parser.finish();
 
+    const reportedTokensValid =
+      reportedCompletion !== undefined &&
+      Number.isFinite(reportedCompletion) &&
+      reportedCompletion >= 0;
+    let consumedTokens: number;
+    let estimatedCompletionTokens: number | null = null;
+    if (reportedTokensValid) {
+      consumedTokens = Math.ceil(reportedCompletion as number);
+    } else {
+      estimatedCompletionTokens = Math.min(
+        iterationLimit,
+        Math.max(1, Math.ceil(iterOutputChars / CHARS_PER_TOKEN_ESTIMATE)),
+      );
+      consumedTokens = estimatedCompletionTokens;
+    }
+
     logger.debug(
       {
         iter,
-        finishReason: iterFinishReason,
-        completionTokens: usage?.completion_tokens,
+        stopReason: iterFinishReason,
+        reportedCompletionTokens: reportedTokensValid ? consumedTokens : null,
+        estimatedCompletionTokens,
+        consumedTokens,
+        remainingOutputBefore: remainingOutput,
+        remainingOutputAfter: remainingOutput - consumedTokens,
         callsCount: finalize(toolCallAcc).length,
         contentLen: iterContent.length,
       },
@@ -495,12 +560,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       break;
     }
 
-    remainingOutput -=
-      reportedCompletion !== undefined &&
-      Number.isFinite(reportedCompletion) &&
-      reportedCompletion >= 0
-        ? Math.ceil(reportedCompletion)
-        : iterationLimit;
+    remainingOutput -= consumedTokens;
 
     const calls = finalize(toolCallAcc);
 
@@ -604,6 +664,20 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             ? "File belum berhasil dibuat. Silakan coba lagi."
             : "File belum berhasil ditampilkan. Coba sebutkan nama filenya.";
       } else {
+        if (forcedSynthesis && hadSuccessfulTool) {
+          const hasAnswer = emitter.blocks.some(
+            (b) =>
+              (b.type === "text" && b.markdown.trim().length > 0) ||
+              (b.type === "code" && b.content.trim().length > 0),
+          );
+          if (!hasAnswer) {
+            emitter.emitAtomic({
+              type: "text",
+              markdown:
+                "_Belum ada jawaban final yang bisa dirumuskan dalam batas ini. Beberapa langkah sudah dijalankan untuk mengumpulkan informasi; coba pecah pertanyaan menjadi bagian yang lebih kecil._",
+            });
+          }
+        }
         natural = true;
       }
 
@@ -631,6 +705,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     let shouldBreak = false;
     let fileActionFailed = false;
+    let editMessage: string | undefined;
 
     for (const call of calls) {
       if (input.signal.aborted) {
@@ -728,6 +803,8 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         break;
       }
 
+      if (toolResult.ok) hadSuccessfulTool = true;
+
       if (terminalFirstStep && call.name === "run_command" && !toolResult.ok) {
         const code = commandFailureCode(toolResult.errorCode);
 
@@ -749,6 +826,13 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       }
       if (input.fileAction && !toolResult.ok) {
         fileActionFailed = true;
+        if (
+          call.name === "place_image_in_pdf" &&
+          toolResult.errorCode === "PDF_EDIT_FAILED"
+        ) {
+          const detail = JSON.parse(toolResult.content) as { message?: string };
+          editMessage = detail.message;
+        }
 
         logger.warn(
           {
@@ -765,6 +849,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         call.id,
         toolResult.ok,
         toolResult.ok ? `${call.name} ok` : "Operasi belum berhasil.",
+        toolResult.ok ? undefined : toolResult.errorCode,
       );
 
       workingMessages.push({
@@ -806,11 +891,13 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         natural = true;
       } else {
         errorCode = "FILE_ACTION_INCOMPLETE";
-        error = presented
-          ? "Sebagian file sudah tersedia. Ada file lain yang belum berhasil diproses."
-          : input.fileAction === "create_file"
-            ? "File belum berhasil dibuat. Silakan coba lagi."
-            : "File belum tersedia untuk ditampilkan. Coba sebutkan nama file yang dimaksud.";
+        error =
+          editMessage ??
+          (presented
+            ? "Sebagian file sudah tersedia. Ada file lain yang belum berhasil diproses."
+            : input.fileAction === "create_file"
+              ? "File belum berhasil dibuat. Silakan coba lagi."
+              : "File belum tersedia untuk ditampilkan. Coba sebutkan nama file yang dimaksud.");
       }
 
       break;

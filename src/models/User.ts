@@ -96,6 +96,9 @@ const userSchema = new Schema(
     donorSince: { type: Date, default: undefined },
     personality: { type: personalitySchema, default: undefined },
     styleProfile: { type: styleProfileSchema, default: undefined },
+    disabled: { type: Boolean, default: false },
+    recentCreditOps: { type: [String], default: undefined },
+    memoryMigratedV1: { type: Boolean, default: false },
   },
   { timestamps: true },
 );

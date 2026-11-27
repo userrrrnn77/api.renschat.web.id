@@ -35,6 +35,10 @@ export interface IGenerationJob {
   /** Refund kredit idempotent: true = sudah dikembalikan. */
   refunded: boolean;
   attempts: number;
+  // Phase 12: local worker lease.
+  leaseOwner?: string | null;
+  leaseUntil?: Date | null;
+  heartbeatAt?: Date | null;
   queuedAt: Date;
   startedAt?: Date;
   finishedAt?: Date;
@@ -84,6 +88,9 @@ const generationJobSchema = new Schema<IGenerationJob>(
     creditCost: { type: creditCostSchema, required: true },
     refunded: { type: Boolean, default: false },
     attempts: { type: Number, default: 0, min: 0 },
+    leaseOwner: { type: String, default: null },
+    leaseUntil: { type: Date, default: null },
+    heartbeatAt: { type: Date, default: null },
     queuedAt: { type: Date, required: true },
     startedAt: { type: Date, default: undefined },
     finishedAt: { type: Date, default: undefined },
@@ -93,6 +100,7 @@ const generationJobSchema = new Schema<IGenerationJob>(
 
 generationJobSchema.index({ userId: 1, status: 1 });
 generationJobSchema.index({ status: 1, queuedAt: 1 });
+generationJobSchema.index({ status: 1, leaseUntil: 1 });
 
 export const GenerationJobModel: Model<IGenerationJob> =
   (mongoose.models.GenerationJob as Model<IGenerationJob>) ??

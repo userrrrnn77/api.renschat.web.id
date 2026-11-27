@@ -1,0 +1,52 @@
+groups:
+  - name: renschat-turns
+    rules:
+      - alert: TurnErrorRateHigh
+        expr: >
+          (sum(increase(renschat_turns_total{status="error"}[15m]))
+          / sum(increase(renschat_turns_total[15m]))) > 0.2
+          and sum(increase(renschat_turns_total[15m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+
+      - alert: TurnGenerationP95High
+        expr: >
+          histogram_quantile(0.95, sum by (le) (rate(renschat_turn_phase_duration_seconds_bucket{phase="generating"}[15m]))) > 90
+          and sum(increase(renschat_turn_phase_duration_seconds_count{phase="generating"}[15m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+
+      - alert: TurnSlotRejectionsHigh
+        expr: >
+          (sum(increase(renschat_turn_slot_decisions_total{outcome="rejected"}[10m]))
+          / sum(increase(renschat_turn_slot_decisions_total[10m]))) > 0.1
+          and sum(increase(renschat_turn_slot_decisions_total[10m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+
+      - alert: LlmUsageUnreportedHigh
+        expr: >
+          (sum(increase(renschat_llm_calls_total{usage="unreported",outcome="ok"}[30m]))
+          / sum(increase(renschat_llm_calls_total{outcome="ok"}[30m]))) > 0.5
+          and sum(increase(renschat_llm_calls_total{outcome="ok"}[30m])) >= 20
+        for: 10m
+        labels:
+          severity: info
+
+      - alert: ToolFailureRateHigh
+        expr: >
+          (sum by (tool) (increase(renschat_tool_calls_total{outcome="error"}[30m]))
+          / sum by (tool) (increase(renschat_tool_calls_total[30m]))) > 0.3
+          and sum by (tool) (increase(renschat_tool_calls_total[30m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+
+      - alert: MetricsScrapeDown
+        expr: up{job="renschat-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical

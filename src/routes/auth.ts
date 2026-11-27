@@ -7,6 +7,8 @@ import {
   register,
   login,
   logout,
+  logoutAll,
+  refresh,
   me,
   googleStart,
   googleCallback,
@@ -16,7 +18,9 @@ export const authRouter = Router();
 
 authRouter.post("/register", authLimiter, register);
 authRouter.post("/login", authLimiter, login);
+authRouter.post("/refresh", authLimiter, refresh);
 authRouter.post("/logout", logout);
+authRouter.post("/logout-all", requireAuth, logoutAll);
 authRouter.get("/me", requireAuth, me);
 
 // Google OAuth

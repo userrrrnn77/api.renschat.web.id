@@ -86,6 +86,8 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     generation,
   } = params;
 
+  const traceId =
+    typeof res.locals.traceId === "string" ? res.locals.traceId : undefined;
   setupSseHeaders(res);
   const sse = createSseSender(res);
   const ping = startPing(sse);
@@ -144,6 +146,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
           text,
           attachmentIds,
           ...(generation !== undefined ? { generation } : {}),
+          ...(traceId !== undefined ? { traceId } : {}),
           sseSend: sse.send,
           signal: ac.signal,
         });
@@ -197,10 +200,11 @@ async function validateAttachments(
   sessionId: Types.ObjectId,
   userId: Types.ObjectId,
 ): Promise<string[]> {
-  const attachmentIds = rawIds.filter((id) => /^[a-f0-9]{24}$/i.test(id));
-  if (attachmentIds.length !== rawIds.length) {
+  const validIds = rawIds.filter((id) => /^[a-f0-9]{24}$/i.test(id));
+  if (validIds.length !== rawIds.length) {
     throw AppError.badRequest("Some attachmentIds are invalid");
   }
+  const attachmentIds = [...new Set(validIds)];
   if (attachmentIds.length > 0) {
     const found = await FileDocModel.find({
       _id: { $in: attachmentIds },

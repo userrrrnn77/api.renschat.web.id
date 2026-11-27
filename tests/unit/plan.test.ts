@@ -1,64 +1,44 @@
-// tests/unit/plan.test.ts
-import { describe, test, expect, beforeEach } from "bun:test";
-import { mock } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { env } from "../../src/config/env.js";
+import { resolveGenerationPlan } from "../../src/services/generation/plan.js";
 
-// Mock assertGlobalDailyCap BEFORE importing plan.js (static import order matters).
-mock.module("../../src/services/generation/budget.service.js", () => ({
-  assertGlobalDailyCap: async () => {
-    // no-op by default; individual tests override via mutable state
-    if (capExceeded) {
-      const { AppError } = await import("../../src/middleware/error.js");
-      throw new AppError(
-        "MEDIA_DISABLED",
-        503,
-        "Fitur media sedang dinonaktifkan sementara.",
-      );
-    }
-  },
-}));
+const initialMedia = env.MEDIA_ENABLED;
+afterEach(() => { env.MEDIA_ENABLED = initialMedia; });
 
-let capExceeded = false;
-
-const { resolveVideoEngine } =
-  await import("../../src/services/generation/plan.js");
-
-const donorUser = {
-  credits: { imageFlux3: 0, videoCosmos: 4 },
-  donorSince: new Date(),
-};
-const nonDonor = {
-  credits: { imageFlux3: 0, videoCosmos: 0 },
-  donorSince: null,
-};
-
-describe("resolveVideoEngine", () => {
-  beforeEach(() => {
-    capExceeded = false;
+describe("resolveGenerationPlan", () => {
+  test("auto defaults and reference images", () => {
+    const plan = resolveGenerationPlan(undefined, ["img-a"]);
+    expect(plan.mode).toBe("auto");
+    expect(plan.videoEngine).toBe("auto");
+    expect(plan.videoAspect).toBe("16:9");
+    expect(plan.referenceImageIds).toEqual(["img-a"]);
   });
 
-  test("explicit python → python", async () => {
-    expect(await resolveVideoEngine(donorUser, "python")).toBe("python");
-    expect(await resolveVideoEngine(nonDonor, "python")).toBe("python");
+  test("image requests use the supported Flux model", () => {
+    const plan = resolveGenerationPlan({ mode: "image", imageModel: "flux3-klein" }, []);
+    expect(plan.imageModel).toBe("flux2-klein");
+    expect(plan.mode).toBe("image");
   });
 
-  test("explicit cosmos + donor with credits → cosmos", async () => {
-    expect(await resolveVideoEngine(donorUser, "cosmos")).toBe("cosmos");
+  test("preserves requested aspect", () => {
+    const plan = resolveGenerationPlan({ mode: "auto", video: { engine: "python", aspect: "9:16" } }, []);
+    expect(plan.videoAspect).toBe("9:16");
+    expect(plan.videoEngine).toBe("auto");
   });
 
-  test("explicit cosmos + non-donor → falls back to python", async () => {
-    expect(await resolveVideoEngine(nonDonor, "cosmos")).toBe("python");
+  test("video mode is disabled", () => {
+    expect(() => resolveGenerationPlan({ mode: "video" }, [])).toThrow(
+      /video sedang dijeda/i,
+    );
   });
 
-  test("auto + donor with credits + cap OK → cosmos", async () => {
-    expect(await resolveVideoEngine(donorUser, "auto")).toBe("cosmos");
+  test("enabled media exposes image generation only", () => {
+    env.MEDIA_ENABLED = true;
+    expect([...resolveGenerationPlan(undefined, []).allowedMediaTools]).toEqual(["generate_image"]);
   });
 
-  test("auto + donor with credits + cap exceeded → python", async () => {
-    capExceeded = true;
-    expect(await resolveVideoEngine(donorUser, "auto")).toBe("python");
-  });
-
-  test("auto + non-donor → python", async () => {
-    expect(await resolveVideoEngine(nonDonor, "auto")).toBe("python");
+  test("disabled media exposes no media tools", () => {
+    env.MEDIA_ENABLED = false;
+    expect(resolveGenerationPlan(undefined, []).allowedMediaTools.size).toBe(0);
   });
 });

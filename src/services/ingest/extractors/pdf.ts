@@ -45,7 +45,7 @@ async function rasterizePdf(buf: Buffer, maxPages: number): Promise<Buffer[]> {
 
     const files = (await readdir(dir))
       .filter((f) => f.startsWith("page") && f.endsWith(".png"))
-      .sort();
+      .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
     return await Promise.all(files.map((f) => readFile(join(dir, f))));
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -54,12 +54,14 @@ async function rasterizePdf(buf: Buffer, maxPages: number): Promise<Buffer[]> {
 
 export async function extractPdf(buf: Buffer): Promise<PdfExtract> {
   const pdf = await getDocumentProxy(new Uint8Array(buf));
-  const { totalPages, text } = await extractText(pdf, { mergePages: true });
-  const fullText = Array.isArray(text) ? text.join("\n\n") : text;
+  const { totalPages, text } = await extractText(pdf, { mergePages: false });
+  const pages = Array.isArray(text) ? text : [text];
+  const fullText = pages.join("\n\n");
+  const labeled = pages.map((body, i) => `## Halaman ${i + 1}\n\n${body}`);
 
   const avgCharsPerPage = totalPages > 0 ? fullText.length / totalPages : 0;
-  if (avgCharsPerPage >= 100) {
-    return { kind: "pdf", text: fullText, pages: totalPages };
+  if (avgCharsPerPage >= 100 && pages.every((body) => body.trim().length > 0)) {
+    return { kind: "pdf", text: labeled.join("\n\n"), pages: totalPages };
   }
 
   // Scan PDF — OCR pakai Vision per halaman.
@@ -75,14 +77,14 @@ export async function extractPdf(buf: Buffer): Promise<PdfExtract> {
     const results = await Promise.all(batch.map((img) => digestImage(img)));
     for (let j = 0; j < results.length; j++) {
       ocrTexts.push(
-        `## Halaman ${i + j + 1}\n\n${results[j].ocrText || results[j].summary}`,
+        `## Halaman ${i + j + 1}\n\n${pages[i + j] ?? ""}\n\n[OCR] ${results[j].ocrText || results[j].summary}`,
       );
     }
   }
 
   return {
     kind: "pdf-scan",
-    text: ocrTexts.join("\n\n"),
+    text: [...ocrTexts, ...labeled.slice(images.length)].join("\n\n"),
     pages: totalPages,
     ocrPages: images.length,
   };

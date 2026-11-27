@@ -7,10 +7,18 @@ import { UserModel } from "../models/User.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import {
-  signToken,
-  COOKIE_NAME,
-  COOKIE_MAX_AGE_MS,
+  ACCESS_COOKIE,
+  REFRESH_COOKIE,
+  ACCESS_COOKIE_MAX_AGE_MS,
+  REFRESH_COOKIE_MAX_AGE_MS,
+  verifyAccessToken,
 } from "../services/auth/tokens.js";
+import {
+  createSession,
+  rotateRefreshToken,
+  revokeSession,
+  revokeAllForUser,
+} from "../services/auth/session.js";
 import {
   generatePkce,
   buildAuthUrl,
@@ -33,14 +41,34 @@ const LoginBody = z.object({
   password: z.string().min(1).max(128),
 });
 
-function setAuthCookie(res: Response, token: string): void {
-  res.cookie(COOKIE_NAME, token, {
+function setAccessCookie(res: Response, token: string): void {
+  res.cookie(ACCESS_COOKIE, token, {
     httpOnly: true,
     secure: env.NODE_ENV === "production",
     sameSite: env.NODE_ENV === "production" ? "none" : "lax",
-    maxAge: COOKIE_MAX_AGE_MS,
+    maxAge: ACCESS_COOKIE_MAX_AGE_MS,
     path: "/",
   });
+}
+
+function setRefreshCookie(res: Response, token: string): void {
+  res.cookie(REFRESH_COOKIE, token, {
+    httpOnly: true,
+    secure: env.NODE_ENV === "production",
+    sameSite: env.NODE_ENV === "production" ? "none" : "lax",
+    maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+    path: "/api/auth",
+  });
+}
+
+function clearAuthCookies(res: Response): void {
+  res.clearCookie(ACCESS_COOKIE, { path: "/" });
+  res.clearCookie(REFRESH_COOKIE, { path: "/api/auth" });
+}
+
+function readUserAgent(req: Request): string | undefined {
+  const ua = req.headers["user-agent"];
+  return typeof ua === "string" ? ua : undefined;
 }
 
 interface PublicUserInput {
@@ -81,8 +109,12 @@ export async function register(req: Request, res: Response): Promise<void> {
     authProviders: ["password"],
   });
 
-  const token = await signToken(user._id.toString());
-  setAuthCookie(res, token);
+  const userAgent = readUserAgent(req);
+  const session = await createSession(user._id, {
+    ...(userAgent !== undefined ? { userAgent } : {}),
+  });
+  setAccessCookie(res, session.accessToken);
+  setRefreshCookie(res, session.refreshToken);
 
   res.status(201).json(publicUser(user));
 }
@@ -97,14 +129,62 @@ export async function login(req: Request, res: Response): Promise<void> {
   const ok = await Bun.password.verify(body.password, user.passwordHash);
   if (!ok) throw AppError.unauthorized("Invalid credentials");
 
-  const token = await signToken(user._id.toString());
-  setAuthCookie(res, token);
+  const userAgent = readUserAgent(req);
+  const session = await createSession(user._id, {
+    ...(userAgent !== undefined ? { userAgent } : {}),
+  });
+  setAccessCookie(res, session.accessToken);
+  setRefreshCookie(res, session.refreshToken);
 
   res.json(publicUser(user));
 }
 
-export function logout(_req: Request, res: Response): void {
-  res.clearCookie(COOKIE_NAME, { path: "/" });
+export async function logout(req: Request, res: Response): Promise<void> {
+  const token = (req.cookies as Record<string, string | undefined>)[
+    ACCESS_COOKIE
+  ];
+  if (token) {
+    try {
+      const payload = await verifyAccessToken(token);
+      if (payload.legacy !== true) {
+        await revokeSession(payload.sid, "user_logout");
+      }
+    } catch {
+      // best-effort revocation
+    }
+  }
+  clearAuthCookies(res);
+  res.status(204).end();
+}
+
+export async function logoutAll(_req: Request, res: Response): Promise<void> {
+  const userId = getUserId(res);
+  await revokeAllForUser(userId, "user_logout_all");
+  clearAuthCookies(res);
+  res.status(204).end();
+}
+
+export async function refresh(req: Request, res: Response): Promise<void> {
+  const token = (req.cookies as Record<string, string | undefined>)[
+    REFRESH_COOKIE
+  ];
+  if (!token) {
+    clearAuthCookies(res);
+    res.status(401).json({ error: "missing_refresh_token" });
+    return;
+  }
+
+  const result = await rotateRefreshToken(token);
+  if (result.kind === "not-found" || result.kind === "reuse-detected") {
+    clearAuthCookies(res);
+    res.status(401).json({ error: "invalid_refresh_token" });
+    return;
+  }
+
+  setAccessCookie(res, result.accessToken);
+  if (result.setRefreshCookie) {
+    setRefreshCookie(res, result.refreshToken);
+  }
   res.status(204).end();
 }
 
@@ -169,8 +249,12 @@ export async function googleCallback(
     const payload = await verifyIdToken(idToken, parsedState.nonce);
     const user = await linkOrCreateUser(payload);
 
-    const token = await signToken(user._id.toString());
-    setAuthCookie(res, token);
+    const userAgent = readUserAgent(req);
+    const session = await createSession(user._id, {
+      ...(userAgent !== undefined ? { userAgent } : {}),
+    });
+    setAccessCookie(res, session.accessToken);
+    setRefreshCookie(res, session.refreshToken);
 
     res.redirect(postLogin);
   } catch (err) {
