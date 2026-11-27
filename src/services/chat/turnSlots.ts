@@ -207,7 +207,11 @@ export async function reserveTurnSlot(
   recordSlotDecision({
     outcome,
     scope:
-      outcome === "rejected" ? (userCount >= maxUser ? "user" : "global") : "none",
+      outcome === "rejected"
+        ? userCount >= maxUser
+          ? "user"
+          : "global"
+        : "none",
     backend: usedRedis ? "redis" : "memory",
     globalCount,
   });
@@ -302,9 +306,11 @@ export async function getActiveSlotCounts(userId: string): Promise<{
 }> {
   if (isRedisReady()) {
     try {
+      const activeAfter = `(${Date.now()}`;
+
       const [user, global] = await Promise.all([
-        redisClient.zcard(USER_KEY(userId)),
-        redisClient.zcard(GLOBAL_KEY),
+        redisClient.zcount(USER_KEY(userId), activeAfter, "+inf"),
+        redisClient.zcount(GLOBAL_KEY, activeAfter, "+inf"),
       ]);
       return { user, global };
     } catch (err) {
@@ -327,9 +333,27 @@ export async function withManagedSlot<T>(
   fn: (slot: TurnSlotHandle) => Promise<T>,
 ): Promise<T> {
   const slot = await reserveTurnSlot(userId, turnKey);
+  return withReservedSlot(slot, fn);
+}
+
+export async function withReservedSlot<T>(
+  slot: TurnSlotHandle,
+  fn: (slot: TurnSlotHandle) => Promise<T>,
+): Promise<T> {
+  let renewal: Promise<void> | undefined;
   const heartbeat = setInterval(
     () => {
-      void slot.renew().catch(() => {});
+      if (!renewal) {
+        renewal = slot
+          .renew()
+          .then(
+            () => {},
+            () => {},
+          )
+          .finally(() => {
+            renewal = undefined;
+          });
+      }
     },
     Math.max(500, env.TURN_SLOT_HEARTBEAT_MS),
   );
@@ -338,6 +362,7 @@ export async function withManagedSlot<T>(
     return await fn(slot);
   } finally {
     clearInterval(heartbeat);
+    await renewal;
     await slot.release().catch(() => {});
   }
 }

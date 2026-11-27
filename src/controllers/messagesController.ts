@@ -33,6 +33,7 @@ import {
   requestStop,
   readRun,
 } from "../services/chat/runLifecycle.js";
+import { withReservedSlot } from "../services/chat/turnSlots.js";
 import { admitTurn } from "../services/chat/turnAdmission.js";
 
 const PostMessageBody = z.object({
@@ -290,73 +291,81 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
   }
   if (!admission) await validate();
 
-  let userMsgId: Types.ObjectId;
+  const processMessage = async () => {
+    let userMsgId: Types.ObjectId;
 
-  if (body.editOfMessageId) {
-    // ── EDIT FLOW ────────────────────────────────────────────────
-    if (!Types.ObjectId.isValid(body.editOfMessageId)) {
-      throw AppError.badRequest("editOfMessageId invalid");
+    if (body.editOfMessageId) {
+      // ── EDIT FLOW ────────────────────────────────────────────────
+      if (!Types.ObjectId.isValid(body.editOfMessageId)) {
+        throw AppError.badRequest("editOfMessageId invalid");
+      }
+      const edited = await MessageModel.findOne({
+        _id: body.editOfMessageId,
+        sessionId: session._id,
+        userId,
+        role: "user",
+      });
+      if (!edited) {
+        throw AppError.notFound("User message not found");
+      }
+
+      edited.blocks = [{ type: "text", markdown: body.text }] as Block[];
+      edited.attachmentIds = attachmentIds.map((id) => new Types.ObjectId(id));
+      edited.tokenEstimate = estimateTokens(body.text);
+      await edited.save();
+
+      await MessageModel.deleteMany({
+        sessionId: session._id,
+        _id: { $ne: edited._id },
+        createdAt: { $gt: edited.createdAt },
+      });
+
+      await maybeResetSummaryIfTruncated(
+        session._id,
+        session.summaryUpToMessageId,
+      );
+
+      userMsgId = edited._id;
+    } else {
+      // ── NEW MESSAGE FLOW ─────────────────────────────────────────
+      const userMsg = await MessageModel.create({
+        ...(admission ? { _id: admission.userMessageId } : {}),
+        sessionId: session._id,
+        userId,
+        role: "user",
+        blocks: [{ type: "text", markdown: body.text }],
+        attachmentIds: attachmentIds.map((id) => new Types.ObjectId(id)),
+        status: "done",
+        tokenEstimate: estimateTokens(body.text),
+      });
+      userMsgId = userMsg._id;
     }
-    const edited = await MessageModel.findOne({
-      _id: body.editOfMessageId,
-      sessionId: session._id,
-      userId,
-      role: "user",
-    });
-    if (!edited) {
-      throw AppError.notFound("User message not found");
-    }
 
-    edited.blocks = [{ type: "text", markdown: body.text }] as Block[];
-    edited.attachmentIds = attachmentIds.map((id) => new Types.ObjectId(id));
-    edited.tokenEstimate = estimateTokens(body.text);
-    await edited.save();
-
-    await MessageModel.deleteMany({
-      sessionId: session._id,
-      _id: { $ne: edited._id },
-      createdAt: { $gt: edited.createdAt },
-    });
-
-    await maybeResetSummaryIfTruncated(
-      session._id,
-      session.summaryUpToMessageId,
+    await SessionModel.updateOne(
+      { _id: session._id },
+      { $set: { lastMessageAt: new Date() } },
     );
 
-    userMsgId = edited._id;
-  } else {
-    // ── NEW MESSAGE FLOW ─────────────────────────────────────────
-    const userMsg = await MessageModel.create({
-      ...(admission ? { _id: admission.userMessageId } : {}),
-      sessionId: session._id,
+    await streamTurn({
+      res,
       userId,
-      role: "user",
-      blocks: [{ type: "text", markdown: body.text }],
-      attachmentIds: attachmentIds.map((id) => new Types.ObjectId(id)),
-      status: "done",
-      tokenEstimate: estimateTokens(body.text),
+      sessionId: session._id,
+      userMessageId: userMsgId,
+      ...(admission ? { assistantId: admission.assistantId } : {}),
+      ...(body.detachable && body.requestId
+        ? { runKey: runKey(userId, session._id, body.requestId) }
+        : {}),
+      text: body.text,
+      attachmentIds,
+      ...(body.generation !== undefined ? { generation: body.generation } : {}),
     });
-    userMsgId = userMsg._id;
+  };
+
+  if (admission?.slot) {
+    await withReservedSlot(admission.slot, processMessage);
+  } else {
+    await processMessage();
   }
-
-  await SessionModel.updateOne(
-    { _id: session._id },
-    { $set: { lastMessageAt: new Date() } },
-  );
-
-  await streamTurn({
-    res,
-    userId,
-    sessionId: session._id,
-    userMessageId: userMsgId,
-    ...(admission ? { assistantId: admission.assistantId } : {}),
-    ...(body.detachable && body.requestId
-      ? { runKey: runKey(userId, session._id, body.requestId) }
-      : {}),
-    text: body.text,
-    attachmentIds,
-    ...(body.generation !== undefined ? { generation: body.generation } : {}),
-  });
 }
 
 function ownedRunKey(req: Request, res: Response) {
