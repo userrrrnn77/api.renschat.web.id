@@ -115,7 +115,7 @@ export class UpstreamError extends Error {
 const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
 const MAX_ATTEMPTS = 3; // percobaan pertama + 2 retry
 const RETRY_BASE_MS = 500;
-const FIRST_TOKEN_TIMEOUT_MS = 60_000;
+const FIRST_TOKEN_TIMEOUT_MS = 240_000;
 const IDLE_TIMEOUT_MS = 120_000;
 
 function isRetriable(err: unknown): boolean {
