@@ -48,6 +48,17 @@ export interface AgentCallbacks {
   ) => void;
 }
 
+/**
+ * Override sisi server untuk turn file. Dipakai Fase 2 agar:
+ * - present_files selalu memakai ID dari resolver follow-up,
+ * - create_file / generate_pdf memakai nama yang sudah disepakati,
+ * sehingga "kirim ulang file itu" tidak menebak ID baru.
+ */
+export interface FileActionOverride {
+  presentFileIds?: string[];
+  suggestedName?: string;
+}
+
 export interface AgentInput {
   messages: ChatMessage[];
   tools: ToolDefinition[];
@@ -72,6 +83,7 @@ export interface AgentInput {
   fileAction?: FileAction;
   requestedFileNames?: string[];
   terminalIntent?: string;
+  fileActionOverride?: FileActionOverride;
 }
 
 export interface AgentResult {
@@ -131,6 +143,7 @@ async function executeWithRepair(
   ctx: ToolContext,
   fileAction?: FileAction,
   resolveMediaAspect?: AgentInput["resolveMediaAspect"],
+  fileActionOverride?: FileActionOverride,
 ): Promise<ToolResult> {
   // Tidak ada retry args yang sama: kalau tool.run side-effect (R2/DB)
   // sukses tapi langkah berikutnya gagal, retry bikin orphan. Model
@@ -152,7 +165,34 @@ async function executeWithRepair(
       typeof parsed === "object" &&
       !Array.isArray(parsed)
     ) {
-      return await tool.run({ ...parsed, present: true }, ctx);
+      const merged: Record<string, unknown> = {
+        ...(parsed as Record<string, unknown>),
+        present: true,
+      };
+      if (
+        fileActionOverride?.suggestedName &&
+        (typeof merged.name !== "string" || merged.name.length === 0)
+      ) {
+        merged.name = fileActionOverride.suggestedName;
+      }
+      return await tool.run(merged, ctx);
+    }
+
+    // Fase 2: present_files dipaksa memakai ID dari resolver follow-up
+    // supaya "kirim ulang file itu" tidak menebak ID baru dan versi tetap.
+    if (
+      fileAction === "present_files" &&
+      tool.name === "present_files" &&
+      fileActionOverride?.presentFileIds?.length
+    ) {
+      const baseArgs =
+        parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      return await tool.run(
+        { ...baseArgs, fileIds: fileActionOverride.presentFileIds },
+        ctx,
+      );
     }
 
     if (tool.kind === "media") {
@@ -349,9 +389,28 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     let pendingLine = "";
     let visibleText = "";
 
+    // Fase 2: turn file tidak boleh mengirim teks konfirmasi lebih dulu
+    // daripada blok file. Buffer teks sampai blok file muncul.
+    const suppressFilePreamble =
+      input.fileAction === "present_files" ||
+      input.fileAction === "create_file" ||
+      input.fileAction === "generate_pdf";
+    let preambleBuffer = "";
+
     function publishLine(index: number, raw: string) {
       const cleaned = publicLine(raw);
       if (!cleaned) return;
+
+      // Fase 2: buffer teks selama turn file sampai minimal satu blok
+      // file muncul. Kalau tool sukses, buffer dibuang; kalau model hanya
+      // memberi teks tanpa tool, buffer di-flush sebagai jawaban aktual.
+      if (
+        suppressFilePreamble &&
+        !emitter.blocks.some((b) => b.type === "file")
+      ) {
+        preambleBuffer += cleaned;
+        return;
+      }
 
       // Simpan whitespace antarbait, tapi jangan buka bubble untuk baris kosong.
       if (!textStarted && !cleaned.trim()) return;
@@ -521,6 +580,21 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       iterContent += tail;
     }
     parser.finish();
+
+    // Fase 2: putuskan nasib teks pembuka pada turn file.
+    // - Ada tool call → buang (blok file akan keluar saat tool.run).
+    // - Tidak ada tool call → flush sebagai jawaban aktual model
+    //   (mis. "file belum tersedia"), lalu alur error FILE_ACTION_INCOMPLETE
+    //   yang sudah ada akan menambahkan pesan hasil.
+    if (suppressFilePreamble && preambleBuffer) {
+      if (finalize(toolCallAcc).length === 0) {
+        emitter.emitAtomic({
+          type: "text",
+          markdown: sanitizeFinalText(preambleBuffer),
+        });
+      }
+      preambleBuffer = "";
+    }
 
     const reportedTokensValid =
       reportedCompletion !== undefined &&
@@ -775,6 +849,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             },
             input.fileAction,
             input.resolveMediaAspect,
+            input.fileActionOverride,
           );
         }
       } catch (err) {

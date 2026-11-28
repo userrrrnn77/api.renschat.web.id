@@ -79,3 +79,179 @@ export function detectFileAction(rawText: string): FileAction | undefined {
 
   return undefined;
 }
+
+// ─── Fase 2: resolusi follow-up pendek ────────────────────────────────────
+// Dipakai coordinator saat detectFileAction tidak match tapi user jelas
+// merujuk file yang sudah ada / dijanjikan di percakapan.
+
+export interface FollowUpFileContext {
+  sessionFiles: Array<{
+    id: string;
+    name: string;
+    mime: string;
+    version: number;
+  }>;
+  presentedFiles: Array<{
+    id: string;
+    name: string;
+    mime: string;
+    version: number;
+    messageIndex: number;
+  }>;
+  lastAssistantText?: string;
+  attachmentIds?: string[];
+}
+
+export type FollowUpResolution =
+  | { action: "present_files"; fileIds: string[]; reason: "resent" | "mana_bre" }
+  | { action: "create_file"; suggestedName: string; reason: "not_sent" }
+  | { action: "generate_pdf"; suggestedName: string; reason: "not_sent_pdf" }
+  | { action: "clarify"; question: string };
+
+const RESEND_VERB =
+  /\bkirim\s+(?:ulang|lagi|balik)\b|\bresend\b|\bmana\s+(?:file|berkas|filenya|pdf|dokumennya)\b|\bmana\s+bre\b|\bbelum\s+(?:lu|kamu|gw|gue)?\s*kirim\b|\bbelum\s+ada\s+(?:file|pdf|dokumen)\b|\btampil(?:in|kan)\s+(?:lagi|dong)?\b|\bpresent(?:kan)?\s+(?:lagi|files?)\b|\btunjuk(?:in|kan)\s+lagi\b|\bshow\s+(?:me\s+)?(?:the\s+)?file\b/i;
+
+const NEW_FILE_HINT =
+  /\bbelum\b[^.]*\b(?:kirim|buat|bikin|jadi|ada)\b/i;
+
+function inferPromisedFile(
+  assistantText: string | undefined,
+  userText: string,
+): FollowUpResolution | undefined {
+  const corpus = `${assistantText ?? ""}\n${userText}`;
+  const explicitName = /([\w-]+\.(?:md|pdf|txt|html|csv|json))/i.exec(corpus)?.[1];
+
+  const mentionsPdf =
+    /\bpdf\b/i.test(corpus) ||
+    /\.pdf\b/i.test(corpus) ||
+    /\blaporan\b|\breport\b/i.test(corpus);
+
+  const mentionsMd =
+    /\bmarkdown\b|\b\.md\b|\bcatatan\b|\bnote\b/i.test(corpus);
+
+  if (mentionsPdf) {
+    return {
+      action: "generate_pdf",
+      suggestedName:
+        explicitName && /\.pdf$/i.test(explicitName)
+          ? explicitName
+          : "dokumen.pdf",
+      reason: "not_sent_pdf",
+    };
+  }
+
+  if (mentionsMd || explicitName) {
+    return {
+      action: "create_file",
+      suggestedName:
+        explicitName && !/\.pdf$/i.test(explicitName)
+          ? explicitName
+          : "catatan.md",
+      reason: "not_sent",
+    };
+  }
+
+  return undefined;
+}
+
+export function resolveFileFollowUp(
+  rawText: string,
+  ctx: FollowUpFileContext,
+): FollowUpResolution | undefined {
+  const text = readInstruction(rawText);
+  if (!text) return undefined;
+
+  // (a) Eksplisit minta dikirim ulang / ditampilkan lagi.
+  if (RESEND_VERB.test(text)) {
+    const explicitName = /([\w-]+\.[a-z][a-z0-9]{0,9})/i.exec(text)?.[1];
+
+    const baseCandidates = ctx.presentedFiles.length
+      ? ctx.presentedFiles
+      : ctx.sessionFiles.map((f) => ({ ...f, messageIndex: -1 }));
+
+    if (baseCandidates.length === 0) {
+      const promised = inferPromisedFile(ctx.lastAssistantText, text);
+      if (promised) return promised;
+      return {
+        action: "clarify",
+        question:
+          "File mana yang kamu maksud? Aku belum punya file tersimpan di sesi ini.",
+      };
+    }
+
+    const matched = explicitName
+      ? baseCandidates.filter(
+          (f) => f.name.toLowerCase() === explicitName.toLowerCase(),
+        )
+      : baseCandidates;
+
+    if (matched.length === 0) {
+      const promised = inferPromisedFile(ctx.lastAssistantText, text);
+      if (promised) return promised;
+      return {
+        action: "clarify",
+        question: `File “${explicitName}” tidak ada di sesi ini. Mau kubuatkan?`,
+      };
+    }
+
+    if (matched.length === 1) {
+      return {
+        action: "present_files",
+        fileIds: [matched[0].id],
+        reason: "resent",
+      };
+    }
+
+    // Beberapa kandidat. Pilih yang terakhir dipresentasikan (bila ada).
+    const newestPresented = [...ctx.presentedFiles].sort(
+      (a, b) => b.messageIndex - a.messageIndex,
+    )[0];
+
+    if (newestPresented && matched.some((m) => m.id === newestPresented.id)) {
+      return {
+        action: "present_files",
+        fileIds: [newestPresented.id],
+        reason: "resent",
+      };
+    }
+
+    const names = matched.slice(0, 5).map((f) => f.name).join(", ");
+    return {
+      action: "clarify",
+      question: `Ada beberapa file: ${names}. Yang mana yang kamu maksud?`,
+    };
+  }
+
+  // (b) "Belum lu kirim" / keluhan file belum datang.
+  if (NEW_FILE_HINT.test(text)) {
+    const promised = inferPromisedFile(ctx.lastAssistantText, text);
+    if (promised) return promised;
+
+    if (ctx.presentedFiles.length > 0) {
+      const newest = [...ctx.presentedFiles].sort(
+        (a, b) => b.messageIndex - a.messageIndex,
+      )[0];
+      return {
+        action: "present_files",
+        fileIds: [newest.id],
+        reason: "resent",
+      };
+    }
+
+    if (ctx.sessionFiles.length === 1) {
+      return {
+        action: "present_files",
+        fileIds: [ctx.sessionFiles[0].id],
+        reason: "resent",
+      };
+    }
+
+    return {
+      action: "clarify",
+      question:
+        "File apa yang kamu maksud? Sebutkan nama atau jenis filenya (PDF/Markdown).",
+    };
+  }
+
+  return undefined;
+}

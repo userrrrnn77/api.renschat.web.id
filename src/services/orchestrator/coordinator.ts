@@ -77,12 +77,18 @@ import {
   decideRetrieval,
 } from "../rag/promptComplexity.js";
 import { requestedFiles } from "../chat/filePlan.js";
-import { detectFileAction, detectTerminalIntent } from "../chat/fileIntent.js";
+import {
+  detectFileAction,
+  detectTerminalIntent,
+  FileAction,
+  resolveFileFollowUp,
+} from "../chat/fileIntent.js";
 import { listCommandNames } from "../tools/terminal/registry.js";
 import {
   buildIdentityAnswer,
   detectDirectIdentityQuestion,
 } from "../chat/identity.js";
+import { listNotes } from "../chat/memory.service.js";
 
 const LEGAL: Record<Phase, Phase[]> = {
   IDLE: ["CLARIFYING", "RETRIEVING", "GENERATING", "DONE", "ABORTED", "ERROR"],
@@ -290,6 +296,35 @@ async function loadBoundedFiles(opts: {
   );
 
   return all;
+}
+
+function parseReplyWrapper(
+  text: string,
+): { messageId: string; quotedText: string } | null {
+  if (!text.startsWith("Konteks pesan RensChat:")) return null;
+  const m =
+    /Kutipan jawaban AI \(([a-f0-9]{24})\):\s*\n([\s\S]*?)\n\s*Pesan pengguna:/i.exec(
+      text,
+    );
+  if (!m) return null;
+  const quotedText = m[2]
+    .split("\n")
+    .map((l) => l.replace(/^>\s?/, ""))
+    .join("\n")
+    .trim();
+  return { messageId: m[1], quotedText };
+}
+
+function findReferencedAttachments(
+  history: BoundedHistoryRow[],
+  messageId: string,
+): string[] {
+  const row = history.find((h) => String(h._id) === messageId);
+  if (!row) return [];
+  const ids = Array.isArray(row.attachmentIds) ? row.attachmentIds : [];
+  return [
+    ...new Set(ids.map(String).filter((id) => /^[a-f0-9]{24}$/i.test(id))),
+  ];
 }
 
 function collectReferenceAttachmentIds(
@@ -546,6 +581,7 @@ async function executeTurn(
       ? text.slice(markerIndex + userMessageMarker.length)
       : text
   ).trim();
+  const replyRef = parseReplyWrapper(text);
   const pureAttachmentListIntent =
     attachmentIds.length > 0 && isPureAttachmentListIntent(earlyInstruction);
 
@@ -568,7 +604,7 @@ async function executeTurn(
   );
 
   // ── Stage A: Paralel loading (history dibatasi) ─────────────────
-  const [session, user, history] = await Promise.all([
+  const [session, user, history, memoryNotes] = await Promise.all([
     SessionModel.findOne({ _id: sessionId, userId }).lean(),
     UserModel.findById(userId).select("+savedNotes").lean(),
     loadBoundedHistory({
@@ -577,6 +613,7 @@ async function executeTurn(
       tokenBudget: env.HISTORY_TOKEN_BUDGET,
       signal,
     }),
+    listNotes(userId),
   ]);
 
   if (!session) throw AppError.notFound();
@@ -584,10 +621,9 @@ async function executeTurn(
 
   // Lampiran reply yang dirujuk ikut disertakan di manifest agar file
   // aktif dan file referensi tidak terpotong batas baca file.
-  const referenceAttachmentIds = collectReferenceAttachmentIds(
-    history,
-    earlyInstruction,
-  );
+  const referenceAttachmentIds = replyRef
+    ? findReferencedAttachments(history, replyRef.messageId)
+    : collectReferenceAttachmentIds(history, earlyInstruction);
   const mustIncludeFileIds = Array.from(
     new Set([
       ...attachmentIds.map(String),
@@ -1010,12 +1046,11 @@ async function executeTurn(
 
       let queryVecPromise: Promise<number[] | null>;
       if (effectiveNeedsEmbedding) {
-        if (preEmbedVec !== null) {
+        // preEmbedVec dihitung dari `text` awal. Setelah klarifikasi
+        // `augmentedText` berbeda; reuse hanya bila teks masukan identik.
+        if (preEmbedVec !== null && augmentedText === text) {
           queryVecPromise = Promise.resolve(preEmbedVec);
         } else {
-          // Edge case: teks awal terklasifikasi simple/medium sehingga
-          // pre-embed tidak jalan, tapi setelah klarifikasi jadi complex.
-          // Lazy-embed di sini agar retrieval tetap dapat vektor.
           queryVecPromise = embedTexts([augmentedText], "query", signal)
             .then((v) => v[0] ?? null)
             .catch((err) => {
@@ -1087,16 +1122,19 @@ async function executeTurn(
       });
     }
 
-    const selectedNotes = selectNotes(user.savedNotes ?? [], augmentedText);
+    const selectedNotes = selectNotes(memoryNotes, augmentedText, {
+      sessionId: sessionId.toString(),
+    });
     const { messages, reference, overBudget } = await buildContext({
       session: { summary: session.summary ?? "" },
       user: {
         timezone: user.timezone,
-        savedNotes: selectedNotes,
+        preSelectedNotes: selectedNotes,
         personality: user.personality ?? undefined,
         styleProfile:
           (user.styleProfile as PersistedStyleProfile | undefined) ?? undefined,
       },
+      replyRef,
       history: history.map((m) => ({
         _id: m._id,
         role: m.role,
@@ -1217,12 +1255,77 @@ async function executeTurn(
     const uniquePair =
       candidates.filter((f) => f.mime === "application/pdf").length === 1 &&
       candidates.filter((f) => f.mime.startsWith("image/")).length === 1;
-    const fileAction =
+    const fileActionBase =
       directPlacement && uniquePair
         ? "place_image_in_pdf"
         : explicitMediaMode || pdfPlacement
           ? undefined
           : detectFileAction(text);
+
+    // Fase 2: resolver follow-up pendek — "mana bre?", "belum lu kirim",
+    // "kirim ulang file itu". Hanya dipakai kalau detectFileAction kosong.
+    let followUpPresentFileIds: string[] | undefined;
+    let followUpSuggestedName: string | undefined;
+    let followUpAction: FileAction | undefined;
+
+    if (!fileActionBase && !explicitMediaMode && !pdfPlacement) {
+      const presentedFiles = history.flatMap((m, idx) =>
+        (m.blocks ?? [])
+          .filter((b): b is typeof b & { type: "file" } => b.type === "file")
+          .map((b) => ({
+            id: b.fileId,
+            name: b.name,
+            mime: b.mime,
+            version: b.version ?? 1,
+            messageIndex: idx,
+          })),
+      );
+      const sessionFiles = files.map((f) => ({
+        id: String(f._id),
+        name: f.name,
+        mime: f.mime,
+        version: f.version,
+      }));
+      const lastAssistantText = [...history]
+        .reverse()
+        .find((m) => m.role === "assistant")
+        ?.blocks?.filter(
+          (b): b is typeof b & { type: "text" } => b.type === "text",
+        )
+        .map((b) => b.markdown)
+        .join("\n");
+
+      const followUp = resolveFileFollowUp(text, {
+        sessionFiles,
+        presentedFiles,
+        ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
+        attachmentIds: attachmentIds.map(String),
+      });
+
+      if (followUp && followUp.action !== "clarify") {
+        followUpAction = followUp.action;
+        if (followUp.action === "present_files") {
+          followUpPresentFileIds = followUp.fileIds;
+        } else if (followUp.action === "generate_pdf") {
+          followUpSuggestedName = followUp.suggestedName;
+        } else if (followUp.action === "create_file") {
+          followUpSuggestedName = followUp.suggestedName;
+        }
+      }
+      // Kalau clarify: biarkan model yang menyampaikan pertanyaan
+      // (system prompt sudah mengatur "tanya file mana yang dimaksud").
+    }
+
+    const fileAction: FileAction | undefined =
+      fileActionBase ?? followUpAction;
+
+    const fileActionOverride:
+      | { presentFileIds?: string[]; suggestedName?: string }
+      | undefined = followUpPresentFileIds
+      ? { presentFileIds: followUpPresentFileIds }
+      : followUpSuggestedName
+        ? { suggestedName: followUpSuggestedName }
+        : undefined;
 
     const terminalIntent =
       !explicitMediaMode &&
@@ -1246,6 +1349,7 @@ async function executeTurn(
           .map((m) => `${String(m._id)}:${m.status}:${blocksToText(m.blocks)}`)
           .join("\n"),
       );
+      const summaryFingerprint = fingerprintString(session.summary ?? "");
       const attachmentFingerprint = fingerprintString(attachmentIds.join(","));
       const filesFingerprint = fingerprintString(
         files
@@ -1287,6 +1391,7 @@ async function executeTurn(
         ragFingerprint,
         generationMode: generation?.mode ?? "auto",
         toolsFingerprint,
+        summaryFingerprint,
       });
 
       const cached = await getCachedTurn(cacheKey);
@@ -1360,6 +1465,7 @@ async function executeTurn(
       attachmentIds.length === 0 &&
       retrieved.length === 0 &&
       clarificationInfo === undefined &&
+      !session.summary &&
       history.length === 0 &&
       referenceAttachmentIds.length === 0
     ) {
@@ -1458,8 +1564,13 @@ async function executeTurn(
       messages,
       ...(fileAction ? { fileAction } : {}),
       ...(fileAction === "create_file"
-        ? { requestedFileNames: requestedFiles(text) }
+        ? {
+            requestedFileNames: followUpSuggestedName
+              ? [followUpSuggestedName]
+              : requestedFiles(text),
+          }
         : {}),
+      ...(fileActionOverride ? { fileActionOverride } : {}),
       ...(terminalIntent ? { terminalIntent } : {}),
       tools: buildToolDefinitions(plan.allowedMediaTools).filter(
         (tool) =>
@@ -1557,6 +1668,7 @@ async function executeTurn(
       attachmentIds.length === 0 &&
       retrieved.length === 0 &&
       clarificationInfo === undefined &&
+      !session.summary &&
       history.length === 0 &&
       referenceAttachmentIds.length === 0
     ) {

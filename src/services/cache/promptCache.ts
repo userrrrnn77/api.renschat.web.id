@@ -13,7 +13,7 @@ import { recordCache } from "../metrics/metrics.js";
  * Phase 2 — Intelligent Prompt Cache (24h).
  * Bump CACHE_VERSION ketika format payload atau komposisi cache key berubah.
  */
-export const CACHE_VERSION = 5;
+export const CACHE_VERSION = 6;
 const KEY_PREFIX = "prompt_cache";
 
 export interface CacheKeyInput {
@@ -33,6 +33,8 @@ export interface CacheKeyInput {
   ragFingerprint: string;
   generationMode: string;
   toolsFingerprint: string;
+  /** Fingerprint session.summary; perubahan ringkasan mengganti jawaban. */
+  summaryFingerprint: string;
 }
 
 export interface CachedTurn {
@@ -67,6 +69,7 @@ export function buildCacheKey(input: CacheKeyInput): string {
     `rag=${input.ragFingerprint}`,
     `gen=${input.generationMode}`,
     `tools=${input.toolsFingerprint}`,
+    `summary=${input.summaryFingerprint}`,
   ].join("|");
 
   const hash = crypto.createHash("sha256").update(payload).digest("hex");

@@ -11,18 +11,35 @@ import {
   upsertNote,
 } from "../services/chat/memory.service.js";
 
-const UpsertBody = z.object({
-  topic: z.string().min(1).max(200).trim(),
-  text: z.string().min(1).max(4000).trim(),
-  scope: z.enum(["user", "session"]).default("user"),
-  sessionId: z
-    .string()
-    .refine((v) => /^[a-f0-9]{24}$/i.test(v), {
-      message: "Invalid sessionId",
-    })
-    .optional(),
-  expiresAt: z.string().datetime().optional(),
-});
+const UpsertBody = z
+  .object({
+    topic: z.string().min(1).max(200).trim(),
+    text: z.string().min(1).max(4000).trim(),
+    scope: z.enum(["user", "session"]).default("user"),
+    sessionId: z
+      .string()
+      .refine((v) => /^[a-f0-9]{24}$/i.test(v), {
+        message: "Invalid sessionId",
+      })
+      .optional(),
+    expiresAt: z.string().datetime().optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.scope === "session" && !v.sessionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sessionId"],
+        message: "sessionId required when scope=session",
+      });
+    }
+    if (v.scope === "user" && v.sessionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sessionId"],
+        message: "sessionId not allowed when scope=user",
+      });
+    }
+  });
 
 function shapeNote(n: Awaited<ReturnType<typeof listNotes>>[number]) {
   return {

@@ -19,6 +19,8 @@
     "eval:baseline": "bun run scripts/evalBaseline.ts",
     "eval:sabotage": "bun run scripts/evalSabotage.ts",
     "probe": "bun --env-file=.env scripts/probe.ts",
+    "probe:file-tool-choice": "bun --env-file=.env scripts/probeFileToolChoice.ts",
+    "probe:file-tool-choice:replay": "bun --env-file=.env scripts/probeFileToolChoiceReplay.ts",
     "check-models": "bun --env-file=.env scripts/checkModels.ts",
     "fence-demo": "bun --env-file=.env scripts/fence-demo.ts",
     "seed-long": "bun --env-file=.env scripts/seedLongSession.ts",

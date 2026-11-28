@@ -220,6 +220,10 @@ export async function* chatStream(
   const body = { ...rest, ...(extra || {}), stream: true };
 
   let attempt = 0;
+  // Fase 1 — retry sekali bila first-token timeout (upstream long-tail).
+  // Tidak mengubah FIRST_TOKEN_TIMEOUT_MS; hanya menambah percobaan.
+  let firstTokenTimeoutRetries = 0;
+  const FIRST_TOKEN_TIMEOUT_RETRY_LIMIT = 1;
   while (attempt < MAX_ATTEMPTS) {
     attempt += 1;
     let yieldedAny = false;
@@ -345,7 +349,7 @@ export async function* chatStream(
             }
 
             const parsed = event as unknown as StreamChunk;
-            
+
             if (parsed.choices?.[0]?.finish_reason) {
               logger.info(
                 {
@@ -364,18 +368,24 @@ export async function* chatStream(
       return;
     } catch (err) {
       const externalAborted = externalSignal?.aborted === true;
-      const retriable = isRetriable(err);
+      const errMsg = (err as Error)?.message ?? "";
+      const isFirstTokenTimeout =
+        errMsg === "first-token timeout" && !yieldedAny;
+      const timeoutRetriable =
+        isFirstTokenTimeout &&
+        firstTokenTimeoutRetries < FIRST_TOKEN_TIMEOUT_RETRY_LIMIT;
+      if (timeoutRetriable) firstTokenTimeoutRetries += 1;
 
-      if (
-        yieldedAny ||
-        externalAborted ||
-        !retriable ||
-        attempt >= MAX_ATTEMPTS
-      ) {
+      const retriable = isRetriable(err) || timeoutRetriable;
+
+      if (yieldedAny || externalAborted || attempt >= MAX_ATTEMPTS) {
         throw err;
       }
       logger.warn(
-        { attempt, status: (err as UpstreamError).status },
+        {
+          attempt,
+          status: (err as UpstreamError).status,
+        },
         "stream retry",
       );
       await backoff(attempt);

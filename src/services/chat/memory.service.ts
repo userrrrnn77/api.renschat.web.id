@@ -31,9 +31,10 @@ async function syncLegacyUserDoc(
   userId: Types.ObjectId,
   notes: IUserMemoryNote[],
 ): Promise<void> {
+  const legacyOnly = notes.filter((n) => (n.scope ?? "user") === "user");
   await UserModel.updateOne(
     { _id: userId },
-    { $set: { savedNotes: notes.map(noteToLegacy) } },
+    { $set: { savedNotes: legacyOnly.map(noteToLegacy) } },
   ).catch((err: unknown) => {
     logger.warn({ err, userId: userId.toString() }, "syncLegacyUserDoc failed");
   });
@@ -74,7 +75,7 @@ async function migrateIfNeeded(
   }));
 
   const existingNotes = (doc?.notes ?? []) as IUserMemoryNote[];
-  const merged = mergeByTopic(existingNotes, migrated);
+  const merged = mergeByKey(existingNotes, migrated);
 
   await UserMemoryModel.updateOne(
     { userId },
@@ -89,14 +90,22 @@ async function migrateIfNeeded(
   return merged;
 }
 
-function mergeByTopic(
+function noteKey(
+  n: Pick<IUserMemoryNote, "scope" | "sessionId" | "topic">,
+): string {
+  const scope: MemoryScope = n.scope ?? "user";
+  const sid = scope === "session" && n.sessionId ? String(n.sessionId) : "g";
+  return `${scope}:${sid}:${normTopic(n.topic)}`;
+}
+
+function mergeByKey(
   a: IUserMemoryNote[],
   b: IUserMemoryNote[],
 ): IUserMemoryNote[] {
   const byKey = new Map<string, IUserMemoryNote>();
-  for (const n of a) byKey.set(normTopic(n.topic), n);
+  for (const n of a) byKey.set(noteKey(n), n);
   for (const n of b) {
-    const k = normTopic(n.topic);
+    const k = noteKey(n);
     const cur = byKey.get(k);
     if (!cur || n.updatedAt.getTime() >= cur.updatedAt.getTime()) {
       byKey.set(k, n);
@@ -129,73 +138,116 @@ export async function listNotes(
 export async function upsertNote(
   input: UpsertNoteInput,
 ): Promise<IUserMemoryNote> {
-  const notes = await migrateIfNeeded(input.userId);
-  const now = new Date();
   const scope = input.scope ?? "user";
-  const key = normTopic(input.topic);
-  const existing = notes.find(
-    (n) => normTopic(n.topic) === key && (n.scope ?? "user") === scope,
-  );
+  const sessionId = scope === "session" ? input.sessionId ?? null : null;
+  if (scope === "session" && !sessionId) {
+    throw new Error("upsertNote: sessionId required for scope=session");
+  }
+  await migrateIfNeeded(input.userId);
 
-  const next: IUserMemoryNote = existing
-    ? {
-        ...existing,
-        topic: input.topic,
-        text: input.text,
-        source: input.source ?? existing.source,
-        provenance: input.provenance ?? existing.provenance,
-        version: (existing.version ?? 1) + 1,
-        updatedAt: now,
-        expiresAt: input.expiresAt ?? existing.expiresAt ?? null,
-      }
-    : {
-        id: randomUUID(),
-        topic: input.topic,
-        text: input.text,
-        scope,
-        sessionId: input.sessionId ?? null,
-        source: input.source ?? "user",
-        provenance: input.provenance,
-        version: 1,
-        createdAt: now,
-        updatedAt: now,
-        expiresAt: input.expiresAt ?? null,
-      };
+  const key = noteKey({ scope, sessionId, topic: input.topic });
+  const now = new Date();
 
-  const after = mergeByTopic(
-    notes.filter((n) => !(normTopic(n.topic) === key && n.scope === scope)),
-    [next],
-  );
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await UserMemoryModel.findOne({
+      userId: input.userId,
+    }).lean();
+    const notes = (doc?.notes ?? []) as IUserMemoryNote[];
+    const existing = notes.find((n) => noteKey(n) === key);
 
-  await UserMemoryModel.updateOne(
-    { userId: input.userId },
-    { $set: { notes: after, migratedFromSavedNotesV1: true } },
-    { upsert: true },
-  );
-  invalidateUser(input.userId.toString());
-  await syncLegacyUserDoc(input.userId, after);
-  return next;
+    const next: IUserMemoryNote = existing
+      ? {
+          ...existing,
+          topic: input.topic,
+          text: input.text,
+          scope,
+          sessionId,
+          source: input.source ?? existing.source,
+          provenance: input.provenance ?? existing.provenance,
+          version: (existing.version ?? 1) + 1,
+          updatedAt: now,
+          expiresAt: input.expiresAt ?? existing.expiresAt ?? null,
+        }
+      : {
+          id: randomUUID(),
+          topic: input.topic,
+          text: input.text,
+          scope,
+          sessionId,
+          source: input.source ?? "user",
+          provenance: input.provenance,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          expiresAt: input.expiresAt ?? null,
+        };
+
+    const after = mergeByKey(
+      notes.filter((n) => noteKey(n) !== key),
+      [next],
+    );
+
+    const filter = doc
+      ? { userId: input.userId, updatedAt: doc.updatedAt }
+      : { userId: input.userId };
+    const res = await UserMemoryModel.updateOne(
+      filter,
+      { $set: { notes: after, migratedFromSavedNotesV1: true } },
+      { upsert: !doc },
+    );
+    const ok = doc ? res.matchedCount === 1 : res.upsertedCount === 1;
+    if (ok) {
+      invalidateUser(input.userId.toString());
+      await syncLegacyUserDoc(input.userId, after);
+      return next;
+    }
+  }
+  throw new Error("upsertNote: concurrent update conflict");
 }
 
 export async function deleteNote(
   userId: Types.ObjectId,
   noteId: string,
 ): Promise<boolean> {
-  const before = await migrateIfNeeded(userId);
-  const after = before.filter((n) => n.id !== noteId);
-  if (after.length === before.length) return false;
+  await migrateIfNeeded(userId);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await UserMemoryModel.findOne({ userId }).lean();
+    if (!doc) return false;
+    const before = (doc.notes ?? []) as IUserMemoryNote[];
+    const after = before.filter((n) => n.id !== noteId);
+    if (after.length === before.length) return false;
 
-  await UserMemoryModel.updateOne({ userId }, { $set: { notes: after } });
-  invalidateUser(userId.toString());
-  await syncLegacyUserDoc(userId, after);
-  return true;
+    const res = await UserMemoryModel.updateOne(
+      { userId, updatedAt: doc.updatedAt },
+      { $set: { notes: after } },
+    );
+    if (res.matchedCount === 1) {
+      invalidateUser(userId.toString());
+      await syncLegacyUserDoc(userId, after);
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function deleteAllNotes(userId: Types.ObjectId): Promise<boolean> {
-  const before = await migrateIfNeeded(userId);
-  if (before.length === 0) return false;
-  await UserMemoryModel.updateOne({ userId }, { $set: { notes: [] } });
-  invalidateUser(userId.toString());
-  await syncLegacyUserDoc(userId, []);
-  return true;
+  await migrateIfNeeded(userId);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await UserMemoryModel.findOne({ userId }).lean();
+    const before = (doc?.notes ?? []) as IUserMemoryNote[];
+    if (before.length === 0) return false;
+
+    const filter = doc
+      ? { userId, updatedAt: doc.updatedAt }
+      : { userId };
+    const res = await UserMemoryModel.updateOne(filter, {
+      $set: { notes: [] },
+    });
+    if (doc && res.matchedCount === 1) {
+      invalidateUser(userId.toString());
+      await syncLegacyUserDoc(userId, []);
+      return true;
+    }
+  }
+  return false;
 }
