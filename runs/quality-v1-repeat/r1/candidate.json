@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Berdasarkan tree yang kamu tampilkan, struktur `src/` terlihat lengkap untuk alur chat coding: **orchestrator → harness → rag → chat**. \n\nYang **kurang** (dan biasanya jadi celah kualitas) dari sisi arsitektur:\n\n| Modul | Fungsi yang Hilang | Kenapa Penting |\n|-------|-------------------|----------------|\n| **Policy / Guardrails** | `src/policy/` — aturan keras: token budget, tool whitelist, refusal rules, PII redaction | Mencegah hallucination tool, bocor data, over-context |\n| **Context Assembly** | `src/context/builder.ts` — merge system prompt + history + RAG + tool results + policy | Saat ini tersebar di `coordinator.ts` & `harness.ts`; sulit diuji & di-tune |\n| **Token Accounting** | `src/tokens/counter.ts` — hitung token per message, estimasi response, enforce budget | Tanpa ini, `promptComplexity.ts` hanya heuristik, bukan hard limit |\n| **Streaming / Delta** | `src/stream/transformer.ts` — normalisasi delta dari provider berbeda, thinking tags, tool call parsing | Kualitas UX streaming (no flicker, tool call ditampilkan rapi) |\n| **Evaluation Harness** | `src/eval/` — golden set, rubric scorer, regression CI | `harness.ts` hanya jalanin case; butuh metrics & gate |\n| **Telemetry / Tracing** | `src/telemetry/` — span per turn: routing, RAG retrieval, tool latency, token usage | Debug kualitas & latency production |\n| **Session / Memory** | `src/session/store.ts` — persist history, summary, user prefs, file manifest | Multi-turn quality butuh konteks jangka panjang |\n| **Provider Adapter** | `src/providers/adapter.ts` — interface unified: chat, embed, rerank, image | Decouple orchestrator dari vendor spesifik |\n\n**Prioritas tinggi** kalau mau naikkan kualitas chat coding:\n1. **Context Builder** — single source of truth prompt assembly\n2. **Token Counter + Budget Enforcer** — hard limit, bukan heuristik\n3. **Policy Guardrails** — refusal & safety yang konsisten\n4. **Eval Harness** — bisa ukur regresi sebelum deploy\n\nMau saya generate skeleton untuk salah satu modul di atas?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1156,
+    "durationMs": 17400,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1349,
+    "durationMs": 1382,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Opsi kedua itu untuk minta ambil potongan (chunk) dari lampiran kalau ada filenya.\n\nMisalnya ada file lampiran, kamu bisa minta: \"ambil chunk lampiran\" dan saya bakal ambil potongan isinya aja. Biasanya dipakai pas buat nanya soal isi file atau dokumentasi tanpa baca total file.\n\nOpsi pertama itu kalo mau lihat ringkasan history percakapan aja.\n\nKayak mana yang kamu mau?",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 504,
+    "durationMs": 1432,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Hanya halaman 1 yang terbaca, jadi total yang bisa dihitung dari bukti saat ini adalah **Rp200.000** (Rp120.000 + Rp80.000).\n\nUntuk total seluruh 10 halaman, saya perlu membaca halaman 2–10. Apakah Anda ingin saya baca sisa halaman PDF tersebut?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 853,
+    "durationMs": 4787,
+    "truncated": false
+  }
+]

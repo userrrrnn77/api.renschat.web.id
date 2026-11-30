@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Kamu punya 4 file inti di `src/` tanpa folder `tests/` atau `scripts/`. Struktur saat ini **terlalu datar** untuk skala production. Berapa yang kurang:\n\n## 1. **Layering & Separation of Concerns**\n```\nsrc/\n├── domain/           # ← HILANG: Pure business logic, entities, value objects\n├── application/      # ← HILANG: Use cases, ports, orchestration logic\n├── infrastructure/   # ← HILANG: DB, HTTP, LLM clients, file system adapters\n├── interfaces/       # ← HILANG: Controllers, CLI, API routes, presenters\n└── shared/           # ← HILANG: Utilities, types, constants, errors\n```\n\nSaat ini `orchestrator/coordinator.ts` campur domain logic + infrastructure calls. `harness.ts` kemungkinan besar test infrastructure tapi ada di `src/`.\n\n## 2. **Module Boundaries (Bounded Contexts)**\n- `chat/` → domain chat, message, session\n- `rag/` → retrieval, embedding, indexing (pisah dari chat)\n- `orchestrator/` → workflow coordination (application layer)\n- `harness/` → **harus pindah ke** `infrastructure/testing/` atau `tools/`\n\n## 3. **Dependency Rule Violations (Probable)**\n- `coordinator.ts` import `harness.ts`? → **Wrong direction**\n- `promptComplexity.ts` import `fileIntent.ts`? → **Cross-domain coupling**\n- Infrastructure (LLM client, FS) dipakai langsung di domain files\n\n## 4. **Missing Cross-Cutting Concerns**\n- `shared/errors/` — domain errors, result types\n- `shared/types/` — branded types, DTOs\n- `shared/logger/` — structured logging interface\n- `config/` — env validation, feature flags\n\n## 5. **Entry Points**\n- `main.ts` / `bootstrap.ts` / `cli.ts` — composition root (DI wiring)\n- Belum kelihatan dari tree\n\n---\n\n**Quick check** — buka `coordinator.ts` dan `harness.ts`, lihat import-nya. Kalau `coordinator` import `harness` atau keduanya import LLM client langsung → **inversion needed**.\n\nMau saya baca keempat file itu dan mapping dependency-nya?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1279,
+    "durationMs": 20069,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1101,
+    "durationMs": 1370,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Ambil chunk lampiran berarti mengekstrak bagian spesifik dari file lampiran yang kamu kirim, misalnya berdasarkan judul, nomor halaman, atau potongan teks tertentu.\n\nSedangkan opsi 1, ringkas history, biasanya untuk merangkum narasi atau riwayat dari percakapan atau dokumen lama.\n\nKalau mau ambil chunk lampiran, kamu bisa kasih tahu bagiannya apa aja yang mau diambil (misal: halaman 2, atau paragraf tentang \"fitur X\"). Kalau mau ringkas history, saya bisa langsung mulai dari awal atau dari titik tertentu. Silakan pilih ya bre!",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 542,
+    "durationMs": 1643,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Hanya dua pengeluaran yang terlihat di halaman pertama, jadi total yang bisa dihitung saat ini **Rp200.000**.\n\nTotal laporan utuh belum bisa ditentukan karena 9 halaman lainnya belum terbaca. Kalau kamu punya file PDF-nya, kirimkan di sini supaya aku bisa baca seluruhnya dan menghitung total lengkapnya.",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1298,
+    "durationMs": 3635,
+    "truncated": false
+  }
+]

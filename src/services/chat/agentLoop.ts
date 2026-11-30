@@ -74,6 +74,8 @@ export interface AgentInput {
   signal: AbortSignal;
   /** Allowlist tool media untuk turn ini (tool non-media selalu boleh, §8.5). */
   allowedTools: ReadonlySet<string>;
+  /** Phase 1: tool media yang wajib dipanggil pada iterasi pertama. */
+  requiredMediaTool?: "generate_image";
   /** Plan generation turn ini; diteruskan ke ToolContext. */
   generation: GenerationPlan;
   resolveMediaAspect?: (
@@ -107,6 +109,8 @@ const MAX_ITER = env.MAX_TOOL_ITERATIONS;
 const MAX_ARG_REPAIR = 2;
 const CHARS_PER_TOKEN_ESTIMATE = 4;
 const SYNTHESIS_RESERVE_TOKENS = 1024;
+const INSPECT_FAILED_NOTE =
+  "Pembacaan ulang gambar dengan inspect_image belum berhasil. Jangan mengklaim sudah memeriksa gambar dengan alat. Sebutkan bagian yang belum terbaca, minta user bagian itu satu kali (crop area soal atau ketik opsi yang hilang), dan jangan memilih huruf secara spekulatif.";
 
 function accumulate(
   acc: Map<number, PartialToolCall>,
@@ -299,6 +303,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
   let remainingOutput = env.TURN_OUTPUT_TOKEN_BUDGET;
   const pendingFiles = new Set(input.requestedFileNames ?? []);
   const hasFilePlan = pendingFiles.size > 0;
+  // Fase 2: satu inspect_image per fileId per turn, untuk menghindari
+  // agent loop mengulang pembacaan yang sama saat model ragu.
+  const inspectedFileIds = new Set<string>();
   const emitter = input.emitter;
   const accumulatedToolCalls: Array<{
     id: string;
@@ -371,8 +378,16 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     }
 
     const terminalFirstStep = iter === 0 && Boolean(input.terminalIntent);
+    const forceMediaTool =
+      iter === 0 &&
+      input.requiredMediaTool !== undefined &&
+      !hadSuccessfulTool &&
+      !input.fileAction &&
+      currentTools.some((t) => t.function.name === input.requiredMediaTool);
     const requiredTool =
-      input.fileAction ?? (terminalFirstStep ? "run_command" : undefined);
+      input.fileAction ??
+      (terminalFirstStep ? "run_command" : undefined) ??
+      (forceMediaTool ? input.requiredMediaTool : undefined);
     if (input.signal.aborted) {
       aborted = true;
       break;
@@ -395,6 +410,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       input.fileAction === "present_files" ||
       input.fileAction === "create_file" ||
       input.fileAction === "generate_pdf";
+    const suppressMediaPreamble =
+      forceMediaTool &&
+      !emitter.blocks.some((b) => b.type === "image" || b.type === "video");
     let preambleBuffer = "";
 
     function publishLine(index: number, raw: string) {
@@ -408,6 +426,14 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         suppressFilePreamble &&
         !emitter.blocks.some((b) => b.type === "file")
       ) {
+        preambleBuffer += cleaned;
+        return;
+      }
+
+      // Phase 1: saat tool gambar dipaksa, tahan teks model sampai blok
+      // image hasil eksekusi muncul. Ini mencegah klaim palsu "Jadi"
+      // atau marker [image: ...] lama bocor ke SSE/penyimpanan.
+      if (suppressMediaPreamble) {
         preambleBuffer += cleaned;
         return;
       }
@@ -596,6 +622,13 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       preambleBuffer = "";
     }
 
+    // Phase 1: saat tool gambar dipaksa, buang teks pembuka model —
+    // baik ketika tool sukses (teks hanya basa-basi) maupun ketika
+    // model gagal memanggil tool (teks bisa berisi klaim palsu).
+    if (suppressMediaPreamble && preambleBuffer) {
+      preambleBuffer = "";
+    }
+
     const reportedTokensValid =
       reportedCompletion !== undefined &&
       Number.isFinite(reportedCompletion) &&
@@ -637,6 +670,22 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     remainingOutput -= consumedTokens;
 
     const calls = finalize(toolCallAcc);
+
+    // Phase 1: jika tool gambar dipaksa tetapi model tidak memanggilnya,
+    // hentikan turn dengan status gagal yang jelas. Teks pembuka sudah
+    // dibuang di atas agar klaim palsu tidak tersimpan.
+    if (forceMediaTool) {
+      const called = calls.some((c) => c.name === input.requiredMediaTool);
+      if (!called) {
+        errorCode = "MEDIA_TOOL_NOT_EXECUTED";
+        error = "Permintaan gambar tidak bisa diselesaikan. Silakan coba lagi.";
+        emitter.emitAtomic({
+          type: "text",
+          markdown: "_Permintaan gambar belum berhasil. Silakan coba lagi._",
+        });
+        break;
+      }
+    }
 
     if (accumulatedToolCalls.length + calls.length > env.TURN_MAX_TOOL_CALLS) {
       truncated = true;
@@ -780,6 +829,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     let shouldBreak = false;
     let fileActionFailed = false;
     let editMessage: string | undefined;
+    const deferredNotes: string[] = [];
 
     for (const call of calls) {
       if (input.signal.aborted) {
@@ -833,24 +883,52 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             { available: listToolNames() },
           );
         } else {
-          toolResult = await executeWithRepair(
-            tool,
-            call.args,
-            {
-              userId: input.userId,
-              sessionId: input.sessionId,
-              messageId: input.messageId,
-              abortSignal: input.signal,
-              emit: input.sseSend,
-              emitBlock: (b) => emitter.emitAtomic(b),
-              iteration: iter,
-              generation: input.generation,
-              askClarification: input.askClarification,
-            },
-            input.fileAction,
-            input.resolveMediaAspect,
-            input.fileActionOverride,
-          );
+          let duplicateResult: ToolResult | undefined;
+          if (tool.name === "inspect_image") {
+            try {
+              const parsedArgs = JSON.parse(call.args || "{}") as {
+                fileId?: unknown;
+              };
+              const fileId =
+                typeof parsedArgs.fileId === "string"
+                  ? parsedArgs.fileId
+                  : null;
+              if (fileId) {
+                if (inspectedFileIds.has(fileId)) {
+                  duplicateResult = errorResult(
+                    "ALREADY_INSPECTED",
+                    "Gambar ini sudah dibaca ulang pada turn ini. Gunakan hasil sebelumnya untuk menjawab, atau akhiri dengan kendala spesifik lalu minta user crop area soal atau tulis opsi yang hilang.",
+                  );
+                } else {
+                  inspectedFileIds.add(fileId);
+                }
+              }
+            } catch {
+              // biarkan executeWithRepair melaporkan INVALID_JSON
+            }
+          }
+          if (duplicateResult !== undefined) {
+            toolResult = duplicateResult;
+          } else {
+            toolResult = await executeWithRepair(
+              tool,
+              call.args,
+              {
+                userId: input.userId,
+                sessionId: input.sessionId,
+                messageId: input.messageId,
+                abortSignal: input.signal,
+                emit: input.sseSend,
+                emitBlock: (b) => emitter.emitAtomic(b),
+                iteration: iter,
+                generation: input.generation,
+                askClarification: input.askClarification,
+              },
+              input.fileAction,
+              input.resolveMediaAspect,
+              input.fileActionOverride,
+            );
+          }
         }
       } catch (err) {
         if (err instanceof ClarificationTimeoutError) {
@@ -879,6 +957,14 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       }
 
       if (toolResult.ok) hadSuccessfulTool = true;
+
+      if (
+        tool?.name === "inspect_image" &&
+        !toolResult.ok &&
+        toolResult.errorCode !== "ALREADY_INSPECTED"
+      ) {
+        deferredNotes.push(INSPECT_FAILED_NOTE);
+      }
 
       if (terminalFirstStep && call.name === "run_command" && !toolResult.ok) {
         const code = commandFailureCode(toolResult.errorCode);
@@ -945,6 +1031,13 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             "Pembuatan media gagal. Sampaikan dampaknya secara singkat. Jangan mengklaim bahwa media sudah selesai.",
         });
       }
+      // Phase 1: pastikan generate_image hanya dieksekusi sekali per turn.
+      // Setelah sukses, tool media itu dilepas dari iterasi berikutnya.
+      if (toolResult.ok && tool?.kind === "media") {
+        currentTools = currentTools.filter(
+          (t) => t.function.name !== call.name,
+        );
+      }
 
       if (toolResult.endTurn) {
         endTurnByChoices = true;
@@ -953,6 +1046,10 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     }
 
     if (aborted) break;
+
+    for (const note of new Set(deferredNotes)) {
+      workingMessages.push({ role: "system", content: note });
+    }
 
     if (input.fileAction) {
       const fileBlockCount = emitter.blocks.filter(

@@ -1,0 +1,42 @@
+{
+  "salt": "e527048b0ae4aee3ba76fbd71f50663b",
+  "generatedAt": "2026-11-29T16:25:17.961Z",
+  "mapping": {
+    "D1": {
+      "A": "baseline",
+      "B": "candidate"
+    },
+    "D2": {
+      "A": "candidate",
+      "B": "baseline"
+    },
+    "D3": {
+      "A": "baseline",
+      "B": "candidate"
+    },
+    "D4": {
+      "A": "baseline",
+      "B": "candidate"
+    },
+    "D5": {
+      "A": "baseline",
+      "B": "candidate"
+    },
+    "D6": {
+      "A": "candidate",
+      "B": "baseline"
+    },
+    "H1": {
+      "A": "baseline",
+      "B": "candidate"
+    },
+    "H2": {
+      "A": "candidate",
+      "B": "baseline"
+    },
+    "H3": {
+      "A": "candidate",
+      "B": "baseline"
+    }
+  }
+}

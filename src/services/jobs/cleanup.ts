@@ -11,6 +11,11 @@ import { getStorage } from "../../storage/index.js";
 import { logger } from "../../config/logger.js";
 import { deleteFileDocById } from "../uploads/delete.js";
 import { releaseExpiredReservations } from "../uploads/quota.js";
+import {
+  processExportJobs,
+  purgeExpiredExports,
+} from "../export/index.js";
+import { processDeletionJobs } from "../deletion/index.js";
 
 const INTERVAL_MS = 15 * 60_000;
 const TMP_MAX_AGE_MS = 60 * 60_000;
@@ -270,6 +275,21 @@ async function runOnce(): Promise<void> {
     await flushExpiredMedia();
   } catch (err) {
     logger.warn({ err }, "flushExpiredMedia failed");
+  }
+  try {
+    await processExportJobs();
+  } catch (err) {
+    logger.warn({ err }, "processExportJobs failed");
+  }
+  try {
+    await processDeletionJobs();
+  } catch (err) {
+    logger.warn({ err }, "processDeletionJobs failed");
+  }
+  try {
+    await purgeExpiredExports();
+  } catch (err) {
+    logger.warn({ err }, "purgeExpiredExports failed");
   }
 }
 

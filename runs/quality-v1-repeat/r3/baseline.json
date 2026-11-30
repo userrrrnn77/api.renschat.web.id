@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Dari tree yang kamu tunjukkin, **test** nya nggak keliatan sama sekali. Flag `-I 'tests\\|scripts'` cuma nyembunyiin folder bernama `tests` atau `scripts` di root. Kalau test-nya colok di samping source (contoh: `src/harness/harness.test.ts` atau `__tests__`), dia tetap muncul.\n\nYang kurang buat kualitas chat coding:\n\n1. **Test file** — unit/integration test untuk tiap modul (`harness`, `rag`, `chat`, `orchestrator`)\n2. **Test utilities** — fixtures, builders, mock helpers\n3. **CI config** — GitHub Actions / GitLab CI untuk jalanin test, lint, typecheck\n4. **Coverage threshold** — enforce minimal coverage di CI\n5. **Integration/E2E test** — test alur penuh: user query → coordinator → RAG → response\n\nMau gw bantu generate struktur test-nya dulu? Bisa pakai Vitest/Jest + Testing Library, atau framework yang kamu pakai sekarang.",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1363,
+    "durationMs": 11452,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1035,
+    "durationMs": 1072,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Opsi kedua, \"ambil chunk lampiran\", biasanya dipakai kalau butuh ambil data spesifik dari file lampiran yang udah diunggah, misalnya: data mentah, statistik, atau potongan kode tertentu. Saya ambil potongan itu dan tampilkan di jawaban tanpa perlu baca file utuh.\n\nOpsi pertama, \"ringkas history\", untuk kalau mau tau ringkas timeline atau sejarah dari sesuatu.\n\nKedua-duanya bisa dipakai dengan Bun (runtime JS), tergantung butuh data apa. Opsi kedua lebih ke eksekusi dan ambil data konkret, opsi pertama lebih ke narasi.\n\nPilihan mana yang kamu mau lanjutkan?",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 480,
+    "durationMs": 1885,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Total pengeluaran dari halaman 1 adalah **Rp200.000** (Rp120.000 + Rp80.000).\n\nKarena 9 halaman lainnya belum terbaca, saya tidak bisa memberikan total laporan lengkap. Mau saya baca sisa halaman PDF-nya untuk menghitung total keseluruhan?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 947,
+    "durationMs": 2112,
+    "truncated": false
+  }
+]

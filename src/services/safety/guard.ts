@@ -203,7 +203,26 @@ export async function checkSafety(
       }
       raw = raced.content;
     } catch (err) {
-      logger.warn({ err, windowIndex: i }, "safety: classifier failed");
+      // Phase 6 — jangan log `err` mentah. `UpstreamError.message` memuat
+      // first 300 chars of upstream response body (`nvidiaClient.ts`),
+      // yang di edge case bisa echo request payload (PII user). Untuk
+      // UpstreamError, log `status` saja (tidak ada payload). Untuk
+      // error lain (network/timeout), `message` adalah string teknis
+      // (mis. "fetch failed") yang aman dipotong.
+      const isUpstream = err instanceof Error && err.name === "UpstreamError";
+      logger.warn(
+        {
+          windowIndex: i,
+          errName: err instanceof Error ? err.name : "unknown",
+          ...(isUpstream
+            ? { errStatus: (err as { status?: number }).status }
+            : {
+                errMessage:
+                  err instanceof Error ? err.message.slice(0, 200) : "",
+              }),
+        },
+        "safety: classifier failed",
+      );
       logDecision("SAFETY_ERROR");
       return {
         safe: false,

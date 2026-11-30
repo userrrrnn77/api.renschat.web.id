@@ -43,6 +43,13 @@ const sessionSchema = new Schema(
     pinned: { type: Boolean, default: false },
     archived: { type: Boolean, default: false },
     lastMessageAt: { type: Date, default: () => new Date() },
+    // Phase 8A — project scope. Null = sesi tanpa project (perilaku
+    // sesi lama). Tidak di-index: query by-id sudah via _id.
+    projectId: {
+      type: Types.ObjectId,
+      ref: "Project",
+      default: null,
+    },
   },
   { timestamps: true },
 );

@@ -21,6 +21,12 @@
       "@db/*": ["./src/db/*"]
     }
   },
-  "include": ["src/**/*", "api/**/*", "server.ts"],
+  "include": [
+    "src/**/*",
+    "api/**/*",
+    "tests/**/*",
+    "scripts/**/*",
+    "server.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

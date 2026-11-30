@@ -37,6 +37,12 @@ chunkSchema.index(
 );
 // Index untuk backfill / audit: query { embeddedAt: { $exists: false } }.
 chunkSchema.index({ embeddedAt: 1 }, { sparse: true });
+// Phase 5 — identifier search `find({sessionId, text: /regex/})` tidak
+// bisa memakai text index (regex bukan $text) dan tanpa index ini akan
+// full scan seluruh collection. Index ini juga mempercepat `$text`
+// (Mongo pakai index text dulu, lalu filter sessionId post-hoc — tapi
+// dengan index sessionId, filtering lebih murah pada sesi kecil).
+chunkSchema.index({ sessionId: 1 });
 
 export const ChunkModel: Model<IChunk> =
   (mongoose.models.Chunk as Model<IChunk>) ??

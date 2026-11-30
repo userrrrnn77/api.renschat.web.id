@@ -352,3 +352,29 @@ export const claimDonationLimiter = rateLimit({
     },
   },
 });
+
+export const exportLimiter = rateLimit({
+  ...createRateLimitOptions("export"),
+  windowMs: 60 * 60_000,
+  limit: isDev ? 20 : 5,
+  keyGenerator: userOrIpKey,
+  message: {
+    error: {
+      code: "RATE_LIMIT",
+      message: "Terlalu banyak permintaan ekspor. Coba lagi nanti.",
+    },
+  },
+});
+
+export const deletionLimiter = rateLimit({
+  ...createRateLimitOptions("deletion"),
+  windowMs: 24 * 60 * 60_000,
+  limit: isDev ? 5 : 2,
+  keyGenerator: userOrIpKey,
+  message: {
+    error: {
+      code: "RATE_LIMIT",
+      message: "Terlalu banyak permintaan penghapusan akun.",
+    },
+  },
+});

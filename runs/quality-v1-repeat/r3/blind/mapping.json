@@ -1,0 +1,22 @@
+{
+  "salt": "44decf711fe17e6070ebcc7ac4eba063",
+  "generatedAt": "2026-11-29T17:07:12.237Z",
+  "mapping": {
+    "D1": {
+      "A": "candidate",
+      "B": "baseline"
+    },
+    "D2": {
+      "A": "candidate",
+      "B": "baseline"
+    },
+    "D4": {
+      "A": "candidate",
+      "B": "baseline"
+    },
+    "D6": {
+      "A": "candidate",
+      "B": "baseline"
+    }
+  }
+}

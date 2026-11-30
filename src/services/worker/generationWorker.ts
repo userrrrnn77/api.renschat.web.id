@@ -10,6 +10,8 @@ import {
 import { executeGenerationJob } from "../generation/executor.js";
 import { refundJobCredits } from "../credits.service.js";
 import { WORKER_ID } from "./lease.js";
+import { classifyError } from "./errors.js";
+import { nextAttemptAtFromNow } from "./backoff.js";
 
 let stopped = false;
 const slots: Promise<void>[] = [];
@@ -45,6 +47,25 @@ async function runSlot(): Promise<void> {
       await sleep(env.WORKER_POLL_MS);
       continue;
     }
+
+    // Cancel persisted sebelum/selama claim → finalisasi.
+    if (job.cancelRequestedAt) {
+      await GenerationJobModel.updateOne(
+        { _id: job._id, leaseOwner: WORKER_ID, status: "running" },
+        {
+          $set: {
+            status: "cancelled",
+            cancelledAt: new Date(),
+            finishedAt: new Date(),
+            leaseOwner: null,
+            leaseUntil: null,
+          },
+        },
+      );
+      await releaseGenerationLease(job._id, WORKER_ID).catch(() => {});
+      continue;
+    }
+
     try {
       const result = await executeGenerationJob(job, async () => {
         const ok = await renewGenerationLease(
@@ -93,14 +114,24 @@ async function failOrRetry(
   error: { code: string; message: string },
 ): Promise<void> {
   if (!job) return;
-  const retry = (job.attempts ?? 1) < env.WORKER_MAX_ATTEMPTS;
-  if (retry) {
+
+  const cls = classifyError(error);
+  const permanent = cls === "permanent";
+  const attempts = job.attempts ?? 1;
+  const exhausted = attempts >= env.WORKER_MAX_ATTEMPTS;
+  const terminal = permanent || exhausted;
+
+  if (!terminal) {
+    const nextAttemptAt = nextAttemptAtFromNow(attempts);
     await GenerationJobModel.updateOne(
       { _id: job._id, leaseOwner: WORKER_ID },
       {
         $set: {
           status: "queued",
           error,
+          lastErrorCode: error.code,
+          lastErrorClass: cls,
+          nextAttemptAt,
           leaseOwner: null,
           leaseUntil: null,
         },
@@ -108,18 +139,27 @@ async function failOrRetry(
     );
     return;
   }
-  await GenerationJobModel.updateOne(
+
+  const res = await GenerationJobModel.updateOne(
     { _id: job._id, leaseOwner: WORKER_ID },
     {
       $set: {
         status: "failed",
         error,
+        lastErrorCode: error.code,
+        lastErrorClass: cls,
         finishedAt: new Date(),
         leaseOwner: null,
         leaseUntil: null,
       },
     },
   );
+  if ((res.modifiedCount ?? 0) === 0) {
+    // Lease lost / job diambil worker lain. Jangan refund di sini —
+    // owner baru yang memutuskan hasil.
+    return;
+  }
+
   const needsRefund =
     job.creditCost.imageFlux3 > 0 || job.creditCost.videoCosmos > 0;
   if (needsRefund) {

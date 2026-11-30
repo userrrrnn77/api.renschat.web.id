@@ -83,6 +83,12 @@ export interface IFileDoc {
   embedLeaseUntil?: Date | null;
   embedHeartbeatAt?: Date | null;
   embedAttempts?: number;
+  // Phase 10: retry/backoff + cancel.
+  nextAttemptAt?: Date | null;
+  cancelRequestedAt?: Date | null;
+  cancelledAt?: Date | null;
+  lastErrorCode?: string | null;
+  lastErrorClass?: "permanent" | "transient" | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -187,6 +193,15 @@ const fileDocSchema = new Schema<IFileDoc>(
     embedLeaseUntil: { type: Date, default: null },
     embedHeartbeatAt: { type: Date, default: null },
     embedAttempts: { type: Number, default: 0, min: 0 },
+    nextAttemptAt: { type: Date, default: null },
+    cancelRequestedAt: { type: Date, default: null },
+    cancelledAt: { type: Date, default: null },
+    lastErrorCode: { type: String, default: null },
+    lastErrorClass: {
+      type: String,
+      enum: ["permanent", "transient"],
+      default: null,
+    },
   },
   { timestamps: true },
 );
@@ -206,6 +221,8 @@ fileDocSchema.index({
   embedLeaseUntil: 1,
   createdAt: 1,
 });
+fileDocSchema.index({ status: 1, nextAttemptAt: 1 });
+fileDocSchema.index({ cancelRequestedAt: 1 }, { sparse: true });
 
 export const FileDocModel: Model<IFileDoc> =
   (mongoose.models.FileDoc as Model<IFileDoc>) ??

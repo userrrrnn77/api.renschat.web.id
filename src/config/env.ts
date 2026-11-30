@@ -53,6 +53,18 @@ const EnvSchema = z
     MODEL_FAST: z.string().default("nvidia/nemotron-3.5-lightning-30b-a3b"),
     MODEL_SUMMARY: z.string().optional(),
     MODEL_SAFETY: z.string().default("nvidia/nemotron-3.5-content-safety"),
+
+    // Phase 7 — model fallback. Fallback hanya untuk error sementara
+    // (429, 5xx, network) SEBELUM output terlihat. Deadline total
+    // mencegah fallback berantai panjang. Default off agar perilaku
+    // baseline tidak berubah tanpa opt-in.
+    FALLBACK_ENABLED: BoolStr.default(false),
+    FALLBACK_MODELS: z.string().default(""),
+    FALLBACK_MAX_ATTEMPTS: IntStr.positive().max(5).default(2),
+    FALLBACK_DEADLINE_MS: IntStr.positive().default(60_000),
+    // Capability lists. Kosong = model support semua capability.
+    LLM_TOOL_MODELS: z.string().default(""),
+    LLM_VISION_MODELS: z.string().default(""),
     SAFETY_ENABLED: BoolStr.default(true),
     SHOW_REASONING: BoolStr.default(false),
     TOOL_MODE: z.enum(["native", "json"]).default("native"),
@@ -70,6 +82,16 @@ const EnvSchema = z
     RAG_TIMEOUT_MS: IntStr.positive().default(5000),
     CHUNK_TARGET_CHARS: IntStr.positive().default(1800),
     CHUNK_OVERLAP_CHARS: IntStr.positive().default(250),
+
+    // Phase 5 — retrieval identifier + query rewrite + reranker.
+    // Semua default aman: identifier aktif (tanpa layanan baru),
+    // rewrite aktif (murah, 1 DB lookup), reranker mati (butuh LLM).
+    RAG_VECTOR_SCAN_LIMIT: IntStr.positive().max(20_000).default(2000),
+    RAG_IDENTIFIER_WEIGHT: z.coerce.number().min(0).max(10).default(1.5),
+    RAG_QUERY_REWRITE_ENABLED: BoolStr.default(true),
+    RAG_RERANK_ENABLED: BoolStr.default(false),
+    RAG_RERANK_CANDIDATES: IntStr.positive().max(50).default(20),
+    RAG_RERANK_TIMEOUT_MS: IntStr.positive().max(10_000).default(2000),
 
     // Embedding (vector search)
     EMBEDDING_ENABLED: BoolStr.default(false),
@@ -245,6 +267,23 @@ const EnvSchema = z
     WORKER_CONCURRENCY_GENERATION: IntStr.positive().default(2),
     WORKER_CONCURRENCY_SUMMARY: IntStr.positive().default(1),
     WORKER_DRAIN_MS: IntStr.positive().default(20_000),
+    // Phase 10 — retry backoff.
+    WORKER_BACKOFF_BASE_MS: IntStr.positive().default(1000),
+    WORKER_BACKOFF_MAX_MS: IntStr.positive().default(60_000),
+    WORKER_BACKOFF_JITTER_RATIO: z.coerce
+      .number()
+      .min(0)
+      .max(1)
+      .default(0.3),
+
+    // Phase 9 — data export & account deletion
+    EXPORT_TTL_HOURS: IntStr.positive().max(24 * 30).default(48),
+    EXPORT_MAX_BYTES: IntStr.positive().default(100 * 1024 * 1024),
+    EXPORT_SIGNED_URL_TTL_SECONDS: IntStr.positive().default(3600),
+    EXPORT_JOB_BATCH: IntStr.positive().default(3),
+    DELETION_GRACE_DAYS: IntStr.positive().max(365).default(30),
+    DELETION_JOB_BATCH: IntStr.positive().default(1),
+    DELETION_BACKUP_RETENTION_DAYS: IntStr.positive().default(7),
   })
   .superRefine((val, ctx) => {
     if (val.LLM_PROVIDER === "openai_compat") {

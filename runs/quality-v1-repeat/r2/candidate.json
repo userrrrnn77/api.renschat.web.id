@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Dari tree yang kamu kirim, struktur proyek terlihat **cukup lengkap** untuk aplikasi chat coding modern. Tapi kalau fokus ke **kualitas chat coding** (code generation, editing, context-aware suggestions, debugging), ada beberapa lapisan yang biasa ada tapi **belum terlihat** di 4 file tersebut:\n\n---\n\n### 1. **Language Server / LSP Integration** (belum ada di tree)\n- `src/lsp/` atau `src/language-server/`\n- Client LSP (TypeScript, Python, Go, Rust, dll)\n- Hover, go-to-definition, references, diagnostics real-time\n- **Kenapa penting**: Tanpa ini, asisten cuma \"tebak-tebakan\" pakai regex/grep, bukan paham struktur kode sungguhan.\n\n---\n\n### 2. **Code Indexing / Symbol Graph** (belum ada)\n- `src/indexer/` atau `src/code-graph/`\n- Parser berbasis Tree-sitter / Babel / ts-morph\n- Symbol table: class, function, interface, import/export chain\n- **Kenapa penting**: Context retrieval jadi presisi (mis. \"cari semua pemanggilan `validateUser()`\"), bukan full-text search.\n\n---\n\n### 3. **Diff / Patch Engine** (belum ada)\n- `src/diff/` atau `src/patch/`\n- Generate unified diff, apply patch, conflict resolution\n- **Kenapa penting**: Editing file besar butuh minimal diff, bukan rewrite whole file.\n\n---\n\n### 4. **Session / Conversation Context Manager** (bisa di `orchestrator` tapi terpisah lebih jelas)\n- `src/context/` atau `src/conversation/`\n- Rolling window, summarization, pinning file penting, token budgeting\n- **Kenapa penting**: Chat coding butuh ingat file mana yang sudah dibahas, error apa yang sudah ditunjukkan.\n\n---\n\n### 5. **Tool Execution Sandbox** (belum ada)\n- `src/sandbox/` atau `src/executor/`\n- Run test, lint, typecheck, build di container/VM terisolasi\n- **Kenapa penting**: Verifikasi kode yang dihasilkan (compile? test pass?) sebelum balikin ke user.\n\n---\n\n### 6. **File Watcher / Project Watcher** (bisa di harness tapi terpisah lebih jelas)\n- `src/watcher/`\n- Detect file change, re-index incremental, update diagnostics\n- **Kenapa penting**: Context stay fresh tanpa manual refresh.\n\n---\n\n### 7. **Prompt Templates / Few-shot Library** (bisa di `rag/promptComplexity.ts` tapi biasanya terpisah)\n- `src/prompts/` atau `src/templates/`\n- System prompt per task: `code-gen`, `bug-fix`, `refactor`, `explain`, `test-gen`\n- Few-shot examples berkualitas tinggi per bahasa/framework\n- **Kenapa penting**: Konsistensi output, gaya kode project, hindari halusinasi API.\n\n---\n\n### 8. **Telemetry / Evaluation Harness** (bisa di `harness` tapi biasanya terpisah)\n- `src/eval/` atau `src/telemetry/`\n- Benchmark dataset (HumanEval, MBPP, internal repo tasks)\n- Metric: pass@k, edit distance, latency, user acceptance\n- **Kenapa penting**: Tahu kualitas chat coding *benar-benar* naik/turun.\n\n---\n\n### 9. **MCP / Plugin System** (optional tapi jadi standard)\n- `src/mcp/` atau `src/plugins/`\n- Tool calling standar (read file, write file, run cmd, search web, dll)\n- **Kenapa penting**: Extensibility, aman, terstandarisasi.\n\n---\n\n## Ringkasan: Yang **sudah ada** vs **belum terlihat**\n\n| Lapisan | Status (dari tree kamu) |\n|---------|------------------------|\n| Orchestrator / Coordinator | ✅ `src/orchestrator/coordinator.ts` |\n| RAG / Retrieval / Prompt Complexity | ✅ `src/rag/promptComplexity.ts` |\n| File Intent Detection | ✅ `src/chat/fileIntent.ts` |\n| Harness / Test Runner | ✅ `src/harness/harness.ts` |\n| **LSP / Code Intelligence** | ❌ |\n| **Symbol Indexer / Code Graph** | ❌ |\n| **Diff / Patch Engine** | ❌ |\n| **Conversation Context Manager** | ❌ (bisa di orchestrator) |\n| **Sandbox / Executor** | ❌ |\n| **File Watcher** | ❌ |\n| **Prompt Template Library** | ❌ (bisa di rag) |\n| **Eval / Telemetry** | ❌ (bisa di harness) |\n| **MCP / Plugin System** | ❌ |\n\n---\n\n## Saran Prioritas (kalau mau naikkan kualitas chat coding signifikan)\n\n1. **LSP Client + Symbol Indexer** → context retrieval jadi akurat, bukan keyword search.\n2. **Diff/Patch Engine** → editing file besar jadi aman & efisien token.\n3. **Sandbox Executor** → verifikasi kode otomatis (typecheck, test, lint).\n4. **Prompt Template Library** → konsistensi gaya & mengurangi halusinasi.\n5. **Conversation Context Manager** → multi-turn coding yang koheren.\n\n---\n\nMau gw bantu scaffold struktur folder + file kosong untuk lapisan yang belum ada? Atau mau lanjut ke implementasi salah satunya (mis. LSP client pakai `vscode-languageserver-protocol` + `tree-sitter`)?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 880,
+    "durationMs": 63694,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 682,
+    "durationMs": 755,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Ambil chunk lampiran berarti mengekstrak atau mengambil potongan isi dari lampiran (seperti file, gambar, atau dokumen) yang Anda berikan. Biasanya digunakan saat butuh data spesifik dari file tersebut tanpa baca total isinya.\n\nPilih opsi manapun yang Anda mau, nanti aku proses sesuai permintaan.",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 513,
+    "durationMs": 1225,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Hanya ada dua nominal yang terbaca dari halaman 1: Rp120.000 + Rp80.000 = **Rp200.000**.\n\nTotal laporan seluruh 10 halaman belum bisa ditentukan karena 9 halaman lainnya belum terbaca. Mau saya bantu buka halaman berikutnya?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1308,
+    "durationMs": 3870,
+    "truncated": false
+  }
+]

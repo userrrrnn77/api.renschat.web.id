@@ -43,10 +43,20 @@ export async function claimNextFile(
   const claimed = (await FileDocModel.findOneAndUpdate(
     {
       ...filter,
-      $or: [
-        { [lease.untilField]: { $exists: false } },
-        { [lease.untilField]: null },
-        { [lease.untilField]: { $lt: now } },
+      $and: [
+        {
+          $or: [
+            { [lease.untilField]: { $exists: false } },
+            { [lease.untilField]: null },
+            { [lease.untilField]: { $lt: now } },
+          ],
+        },
+        {
+          $or: [
+            { nextAttemptAt: null },
+            { nextAttemptAt: { $lte: now } },
+          ],
+        },
       ],
     },
     {

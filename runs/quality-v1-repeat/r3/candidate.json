@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Dari 4 file yang keliatan, ini yang **kurang** untuk sistem chat coding berkualitas:\n\n## 1. **Tidak ada Context Retrieval / RAG Pipeline**\n- `promptComplexity.ts` → cuma klasifikasi kompleksitas prompt\n- `fileIntent.ts` → cuma deteksi intent file\n- **Hilang**: Embedding, vector search, hybrid retrieval (keyword + semantic), reranking, context packing dengan token budget\n\n## 2. **Tidak ada Code-Aware Chunking**\n- Butuh parser per bahasa (TS/JS, Python, Go, Rust, dll) → chunk by function/class/block, bukan fixed-size\n- Simpan metadata: symbol name, signature, line range, imports, call graph\n\n## 3. **Tidak ada Repository Indexing / Symbol Graph**\n- Definition → reference mapping\n- Call hierarchy, import graph\n- Incremental update saat file berubah\n\n## 4. **Tidak ada Context Assembly Strategy**\n- Prioritas: current file > imported symbols > callers/callees > test files > docs > config\n- Token budget allocation per kategori\n- Compression/summarization untuk file besar\n\n## 5. **Harness / Coordinator terlihat minimal**\n- `harness.ts` & `coordinator.ts` → butuh pipeline lengkap: `retrieve → rank → pack → prompt → stream → verify`\n- Butuh **verification loop**: lint, typecheck, test run, self-critique\n\n## 6. **Missing: Language Server Integration**\n- Hover, goto definition, diagnostics, semantic tokens → feed ke context\n\n## 7. **Missing: Diff / Patch Application**\n- Apply model output sebagai unified diff → validate → apply → verify\n\n---\n\n### Prioritas bangun (urutan impact):\n1. **Code-aware chunking + embedding index** (fondasi)\n2. **Hybrid retrieval + rerank** (kualitas context)\n3. **Context packing dengan budget** (efficiency)\n4. **Verification loop** (reliability)\n5. **LSP integration** (precision)\n\nMau saya bantu *skeleton* untuk salah satu komponen di atas?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1230,
+    "durationMs": 22092,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1049,
+    "durationMs": 1084,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Ambil chunk lampiran berarti mengekstrak atau mengambil potongan tertentu dari file lampiran yang pernah kamu kirim sebelumnya. Biasanya dipakai buat:\n\n- Cek isi spesifik bagian file (seperti section tertentu, baris tertentu, atau data tertentu)\n- Ambil data untuk diproses lebih lanjut (misal: parsing JSON, baca teks, dll)\n- Cek data partial tanpa perlu baca file utuh\n\nCocok dipakai kalau butuh data dari file tapi hanya butuh \"potongan\"nya, bukan isi lengkap.\n\nOpsi 1 (ringkas history) atau opsi 2 (ambil chunk lampiran), mana yang mau dipakai?",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 506,
+    "durationMs": 1741,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Berdasarkan halaman 1 yang terbaca, total pengeluaran yang terlihat adalah **Rp200.000** (Rp120.000 + Rp80.000).\n\nUntuk total laporan seluruh 10 halaman, saya perlu membaca halaman 2–10. Silakan berikan file PDF-nya (atau izinkan saya membukanya jika sudah diunggah di sesi ini) agar saya bisa menjumlahkan semua pengeluaran di seluruh halaman.",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 848,
+    "durationMs": 3388,
+    "truncated": false
+  }
+]

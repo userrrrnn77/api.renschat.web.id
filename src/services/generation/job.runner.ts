@@ -119,9 +119,19 @@ export async function claimNextGenerationJob(
   const leaseUntil = new Date(now.getTime() + leaseMs);
   const job = (await GenerationJobModel.findOneAndUpdate(
     {
-      $or: [
-        { status: "queued" },
-        { status: "running", leaseUntil: { $lt: now } },
+      $and: [
+        {
+          $or: [
+            { nextAttemptAt: null },
+            { nextAttemptAt: { $lte: now } },
+          ],
+        },
+        {
+          $or: [
+            { status: "queued" },
+            { status: "running", leaseUntil: { $lt: now } },
+          ],
+        },
       ],
     },
     [

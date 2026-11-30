@@ -2,12 +2,51 @@
 import { env } from "../../config/env.js";
 import type { GenerationPlan } from "../generation/plan.js";
 import type { ReasoningEffort } from "../llm/provider.js";
+import {
+  isCorrectionIntent,
+  isRecheckIntent,
+} from "../chat/turnIntent.js";
+
+/**
+ * Phase 2 — kategori singkat alasan routing. Dipakai untuk log dan
+ * evaluasi offline, bukan untuk keputusan model. Nilai stabil; menambah
+ * nilai baru aman untuk konsumen yang memfilter by prefix.
+ */
+export type HarnessReason =
+  | "harness_disabled"
+  | "attachment_present"
+  | "retrieval_present"
+  | "file_reference"
+  | "recheck_history"
+  | "diagnostic_race"
+  | "media_request"
+  | "office_complex"
+  | "office_standard"
+  | "simple_chat"
+  | "coding_request"
+  | "heavy_verb"
+  | "long_text"
+  | "multi_attachment"
+  | "math_expression"
+  | "default_standard";
+
+export interface HarnessBudget {
+  maxTokens: number;
+  /** Token yang dialokasikan untuk proses berpikir (di luar output). */
+  reasoningBudget: number;
+  /** Token efektif untuk output setelah reasoning budget dikurangi. */
+  outputBudget: number;
+}
 
 export interface HarnessDecision {
   complexity: "simple" | "standard" | "complex";
   model: string;
   reasoning: ReasoningEffort;
   maxTokens: number;
+  /** Phase 2: kategori singkat alasan routing. */
+  reason: HarnessReason;
+  /** Phase 2: budget aktual (bukan hanya maxTokens gabungan). */
+  budget: HarnessBudget;
 }
 
 export interface HarnessInput {
@@ -18,6 +57,27 @@ export interface HarnessInput {
   hasRetrieval: boolean;
   /** Plan generation turn ini; mode eksplisit selalu pakai MODEL_MAIN (§8.6). */
   generation?: GenerationPlan;
+}
+
+const REASONING_BUDGETS: Record<ReasoningEffort, number> = {
+  off: 0,
+  low: 4096,
+  medium: 8192,
+  high: 16384,
+};
+
+function withBudget(
+  base: Omit<HarnessDecision, "budget">,
+): HarnessDecision {
+  const reasoningBudget = REASONING_BUDGETS[base.reasoning] ?? 0;
+  return {
+    ...base,
+    budget: {
+      maxTokens: base.maxTokens,
+      reasoningBudget,
+      outputBudget: Math.max(0, base.maxTokens - reasoningBudget),
+    },
+  };
 }
 
 const OFFICE_SUBJECT =
@@ -50,6 +110,12 @@ function officeComplexity(text: string): "standard" | "complex" | undefined {
 const HEAVY_VERBS =
   /analisis|bandingkan|debug|rancang|arsitektur|buktikan|optimasi|strategi|step by step|kenapa error/i;
 
+// Phase 2 — "kok dobel?" atau "kenapa duplikat" menandakan diagnosis
+// lintas-file yang butuh reasoning tinggi, walau teks user sangat pendek
+// dan tanpa lampiran. Tanpa sinyal ini, teks 1–2 kata jatuh ke simple/off.
+const RACE_DIAGNOSTIC =
+  /\b(?:kok|kenapa|knp|why)\s+(?:dobel|duplikat|double|duplicate|dobel\b)\b|\b(?:race\s+condition|concurrency|concurrent|double[- ]submit|idempoten(?:t)?|idempotency)\b/i;
+
 // §8.6: pesan yang menuntut media tidak boleh jatuh ke MODEL_FAST
 // (model fast lemah di tool calling).
 const MEDIA_KEYWORDS =
@@ -64,11 +130,17 @@ function maxTokensWithMediaBudget(base: number, input: HarnessInput): number {
   return base;
 }
 
-function highEffort(input: HarnessInput): HarnessDecision {
+function highEffort(
+  input: HarnessInput,
+): Omit<HarnessDecision, "reason" | "budget"> {
   // reasoning="high" → 16384 thinking budget. maxTokens harus
   // mengalokasikan thinking budget yang SAMA + headroom output.
   // Sebelumnya budget diambil dari env.REASONING_DEFAULT (bisa "off"
   // atau "low") padahal reasoning-nya dipaksa "high" → mismatch.
+  //
+  // Phase 2: fungsi ini mengembalikan basis tanpa `reason`/`budget`.
+  // Pemanggil wajib melengkapi `reason` dan membungkusnya dengan
+  // `withBudget()` agar bentuknya kembali `HarnessDecision` utuh.
   const HIGH_REASONING_BUDGET = 16384;
   const HIGH_MIN_OUTPUT = 8192; // headroom untuk tool call / file panjang
   return {
@@ -85,18 +157,44 @@ function highEffort(input: HarnessInput): HarnessDecision {
 
 export function classifyTurn(input: HarnessInput): HarnessDecision {
   if (!env.HARNESS_ENABLED) {
-    return {
+    return withBudget({
       complexity: "standard",
       model: env.MODEL_MAIN,
       reasoning: env.REASONING_DEFAULT,
       maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
-    };
+      reason: "harness_disabled",
+    });
   }
 
   if ((input.generation?.mode ?? "auto") === "auto" &&
       (input.attachmentCount > 0 || input.hasRetrieval || (input.fileCount > 0 &&
         /\b(pdf|halaman|page|slide|sheet|file|lampiran|dokumen|tadi|tersebut|workbook|attachment)\b/i.test(input.text)))) {
-    return highEffort(input);
+    const reason: HarnessReason =
+      input.attachmentCount > 0
+        ? "attachment_present"
+        : input.hasRetrieval
+          ? "retrieval_present"
+          : "file_reference";
+    return withBudget({ ...highEffort(input), reason });
+  }
+
+  // Phase 3: "cek lagi" butuh membaca ulang bukti turn sebelumnya, walau
+  // turn ini tidak membawa lampiran. Jangan jatuh ke MODEL_FAST/off.
+  if (
+    (input.generation?.mode ?? "auto") === "auto" &&
+    input.historyLen > 0 &&
+    isRecheckIntent(input.text)
+  ) {
+    return withBudget({ ...highEffort(input), reason: "recheck_history" });
+  }
+
+  // Phase 2: diagnosis duplikasi/race lintas file. Teks pendek dan
+  // tanpa lampiran bukan alasan untuk pakai model fast + reasoning off.
+  if (
+    (input.generation?.mode ?? "auto") === "auto" &&
+    RACE_DIAGNOSTIC.test(input.text)
+  ) {
+    return withBudget({ ...highEffort(input), reason: "diagnostic_race" });
   }
 
   // §8.6: mode generation eksplisit ATAU kata kunci media → paksa MODEL_MAIN.
@@ -107,12 +205,13 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
     (!office && MEDIA_KEYWORDS.test(input.text));
 
   if (isMediaRequest) {
-    return {
+    return withBudget({
       complexity: "standard",
       model: env.MODEL_MAIN,
       reasoning: env.REASONING_DEFAULT,
       maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
-    };
+      reason: "media_request",
+    });
   }
 
   const isCodingRequest =
@@ -127,16 +226,29 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
     !input.text.includes("```") &&
     !HEAVY_VERBS.test(input.text) &&
     input.attachmentCount === 0 &&
-    !input.hasRetrieval;
+    !input.hasRetrieval &&
+    !(input.historyLen > 0 && isCorrectionIntent(input.text));
 
   if (isSimple) {
-    return {
+    return withBudget({
       complexity: "simple",
       model: env.HARNESS_ROUTE_FAST ? env.MODEL_FAST : env.MODEL_MAIN,
       reasoning: "off",
       maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
-    };
+      reason: "simple_chat",
+    });
   }
+
+  // Phase 2: petakan penyebab ke kategori singkat untuk observability.
+  const complexReason: HarnessReason = (() => {
+    if (office === "complex") return "office_complex";
+    if (HEAVY_VERBS.test(input.text)) return "heavy_verb";
+    if (input.text.includes("```")) return "coding_request";
+    if (input.text.length > 600) return "long_text";
+    if (input.attachmentCount >= 2) return "multi_attachment";
+    if (/\b\d+[\+\-\*\/\^]\d+\b/.test(input.text)) return "math_expression";
+    return "default_standard";
+  })();
 
   const isComplex =
     office === "complex" ||
@@ -147,13 +259,21 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
     /\b\d+[\+\-\*\/\^]\d+\b/.test(input.text);
 
   if (isComplex) {
-    return highEffort(input);
+    return withBudget({ ...highEffort(input), reason: complexReason });
   }
 
-  return {
+  const standardReason: HarnessReason =
+    office === "standard"
+      ? "office_standard"
+      : isCodingRequest
+        ? "coding_request"
+        : "default_standard";
+
+  return withBudget({
     complexity: "standard",
     model: env.MODEL_MAIN,
     reasoning: env.REASONING_DEFAULT,
     maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
-  };
+    reason: standardReason,
+  });
 }

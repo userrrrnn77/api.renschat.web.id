@@ -214,7 +214,14 @@ async function checkRateLimit(userId: string): Promise<boolean> {
     }
     return current <= env.WEB_SCRAPE_HOURLY_LIMIT;
   } catch (err) {
-    logger.warn({ err }, "Redis rate limit failed, allowing request");
+    // Phase 6 — REDIS_URL bisa memuat password; jangan log `err` mentah.
+    logger.warn(
+      {
+        errName: err instanceof Error ? err.name : "unknown",
+        errMessage: err instanceof Error ? err.message.slice(0, 200) : "",
+      },
+      "Redis rate limit failed, allowing request",
+    );
     return true; // fallback if Redis is down
   }
 }

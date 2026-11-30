@@ -4,6 +4,8 @@ import { logger } from "../../config/logger.js";
 import { SummaryJobModel } from "../../models/SummaryJob.js";
 import { runSummaryForSession } from "../chat/summarizer.js";
 import { WORKER_ID } from "./lease.js";
+import { classifyError } from "./errors.js";
+import { nextAttemptAtFromNow } from "./backoff.js";
 
 let stopped = false;
 const slots: Promise<void>[] = [];
@@ -36,6 +38,36 @@ async function runSlot(): Promise<void> {
       await sleep(env.WORKER_POLL_MS);
       continue;
     }
+
+    if (job.cancelRequestedAt) {
+      await SummaryJobModel.updateOne(
+        { _id: job._id, leaseOwner: WORKER_ID, status: "running" },
+        {
+          $set: {
+            status: "cancelled",
+            cancelledAt: new Date(),
+            finishedAt: new Date(),
+            leaseOwner: null,
+            leaseUntil: null,
+          },
+        },
+      );
+      continue;
+    }
+
+    const hb = setInterval(() => {
+      void SummaryJobModel.updateOne(
+        { _id: job._id, leaseOwner: WORKER_ID },
+        {
+          $set: {
+            leaseUntil: new Date(Date.now() + env.WORKER_LEASE_MS),
+            heartbeatAt: new Date(),
+          },
+        },
+      ).catch(() => {});
+    }, env.WORKER_HEARTBEAT_MS);
+    hb.unref?.();
+
     try {
       await runSummaryForSession(job.sessionId);
       await SummaryJobModel.updateOne(
@@ -51,20 +83,46 @@ async function runSlot(): Promise<void> {
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const retry =
-        (job.attempts ?? 1) < (job.maxAttempts ?? env.WORKER_MAX_ATTEMPTS);
-      await SummaryJobModel.updateOne(
-        { _id: job._id, leaseOwner: WORKER_ID },
-        {
-          $set: {
-            status: retry ? "queued" : "failed",
-            error: { code: "SUMMARY_FAILED", message },
-            finishedAt: retry ? undefined : new Date(),
-            leaseOwner: null,
-            leaseUntil: null,
+      const cls = classifyError(err);
+      const permanent = cls === "permanent";
+      const attempts = job.attempts ?? 1;
+      const max = job.maxAttempts ?? env.WORKER_MAX_ATTEMPTS;
+      const exhausted = attempts >= max;
+      const terminal = permanent || exhausted;
+
+      if (terminal) {
+        await SummaryJobModel.updateOne(
+          { _id: job._id, leaseOwner: WORKER_ID },
+          {
+            $set: {
+              status: "failed",
+              error: { code: permanent ? "PERMANENT" : "SUMMARY_FAILED", message },
+              lastErrorCode: permanent ? "PERMANENT" : "MAX_ATTEMPTS",
+              lastErrorClass: cls,
+              finishedAt: new Date(),
+              leaseOwner: null,
+              leaseUntil: null,
+            },
           },
-        },
-      );
+        );
+      } else {
+        await SummaryJobModel.updateOne(
+          { _id: job._id, leaseOwner: WORKER_ID },
+          {
+            $set: {
+              status: "queued",
+              error: { code: "SUMMARY_FAILED", message },
+              lastErrorCode: "TRANSIENT",
+              lastErrorClass: cls,
+              nextAttemptAt: nextAttemptAtFromNow(attempts),
+              leaseOwner: null,
+              leaseUntil: null,
+            },
+          },
+        );
+      }
+    } finally {
+      clearInterval(hb);
     }
   }
 }
@@ -73,9 +131,19 @@ async function claimNextSummaryJob() {
   const now = new Date();
   return SummaryJobModel.findOneAndUpdate(
     {
-      $or: [
-        { status: "queued" },
-        { status: "running", leaseUntil: { $lt: now } },
+      $and: [
+        {
+          $or: [
+            { nextAttemptAt: null },
+            { nextAttemptAt: { $lte: now } },
+          ],
+        },
+        {
+          $or: [
+            { status: "queued" },
+            { status: "running", leaseUntil: { $lt: now } },
+          ],
+        },
       ],
     },
     [

@@ -82,3 +82,24 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     message: "Terjadi kesalahan saat memproses permintaan.",
   };
 }
+
+/**
+ * Phase 7 — apakah error ini layak dicoba ke model fallback?
+ * Hanya error sementara. 422 (refused), 400 (bad request), dan
+ * 401/403 (auth) TIDAK layak fallback — deterministik atau masalah
+ * konfigurasi, bukan gangguan upstream.
+ */
+export function isFallbackEligible(err: unknown): boolean {
+  if (err instanceof UpstreamError) {
+    return err.status === 429 || (err.status >= 500 && err.status <= 599);
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (
+    /ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|fetch failed|network/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}

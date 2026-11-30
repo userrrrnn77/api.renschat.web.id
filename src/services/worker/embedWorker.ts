@@ -5,6 +5,8 @@ import { ChunkModel } from "../../models/Chunk.js";
 import { FileDocModel } from "../../models/FileDoc.js";
 import { runEmbeddingForFile } from "../ingest/index.js";
 import { claimNextFile, EMBED_LEASE, WORKER_ID } from "./lease.js";
+import { classifyError } from "./errors.js";
+import { nextAttemptAtFromNow } from "./backoff.js";
 
 let stopped = false;
 const slots: Promise<void>[] = [];
@@ -41,11 +43,36 @@ async function runSlot(): Promise<void> {
       continue;
     }
     const { doc, release } = claimed;
+
+    if (doc.cancelRequestedAt) {
+      await FileDocModel.updateOne(
+        { _id: doc._id, embedLeaseOwner: WORKER_ID },
+        {
+          $set: {
+            indexStatus: "failed",
+            cancelledAt: new Date(),
+            lastErrorCode: "CANCELLED",
+            lastErrorClass: "permanent",
+            embedLeaseOwner: null,
+            embedLeaseUntil: null,
+          },
+        },
+      );
+      await release().catch(() => {});
+      continue;
+    }
+
     try {
-      if ((doc.embedAttempts ?? 0) > env.WORKER_MAX_ATTEMPTS) {
+      if ((doc.embedAttempts ?? 0) >= env.WORKER_MAX_ATTEMPTS) {
         await FileDocModel.updateOne(
           { _id: doc._id, embedLeaseOwner: WORKER_ID },
-          { $set: { indexStatus: "failed" } },
+          {
+            $set: {
+              indexStatus: "failed",
+              lastErrorCode: "MAX_ATTEMPTS",
+              lastErrorClass: "transient",
+            },
+          },
         );
         continue;
       }
@@ -68,6 +95,35 @@ async function runSlot(): Promise<void> {
         },
       );
     } catch (err) {
+      const cls = classifyError(err);
+      const permanent = cls === "permanent";
+      const attempts = doc.embedAttempts ?? 1;
+      const exhausted = attempts >= env.WORKER_MAX_ATTEMPTS;
+      const terminal = permanent || exhausted;
+
+      if (terminal) {
+        await FileDocModel.updateOne(
+          { _id: doc._id, embedLeaseOwner: WORKER_ID },
+          {
+            $set: {
+              indexStatus: "failed",
+              lastErrorCode: permanent ? "PERMANENT" : "MAX_ATTEMPTS",
+              lastErrorClass: cls,
+            },
+          },
+        );
+      } else {
+        await FileDocModel.updateOne(
+          { _id: doc._id, embedLeaseOwner: WORKER_ID },
+          {
+            $set: {
+              nextAttemptAt: nextAttemptAtFromNow(attempts),
+              lastErrorCode: "TRANSIENT",
+              lastErrorClass: cls,
+            },
+          },
+        );
+      }
       logger.error({ err, fileId: doc._id.toString() }, "embed worker failed");
     } finally {
       await release().catch(() => {});

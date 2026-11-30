@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Kurang **entrypoint utama aplikasi** (misal `src/index.ts` atau `src/main.ts`) dan **kode orchestration level atas** yang menghubungkan:\n\n| File yang ada | Peran |\n|---------------|-------|\n| `orchestrator/coordinator.ts` | Koordinasi internal |\n| `chat/fileIntent.ts` | Deteksi intent file |\n| `rag/promptComplexity.ts` | Estimasi kompleksitas prompt |\n| `harness/harness.ts` | Test harness / dev tool |\n\n**Yang tidak terlihat:**\n1. **Bootstrap / wiring** — file yang `import` coordinator, register tools, mulai server/CLI\n2. **HTTP / transport layer** — route definitions, middleware, WebSocket handler\n3. **Config & env loading** — validasi env, default config, feature flags\n4. **DI / service registry** — container atau factory yang menggabungkan RAG, chat, file ops, dst.\n5. **Error boundary / logging setup** — structured logging, error reporting\n\nKalau `coordinator.ts` sudah **entrypoint tunggal** (CLI + server di satu file), berarti tree memang lengkap. Tapi kalau pemisahan concern ada, biasanya masih ada `src/server.ts` / `src/cli.ts` / `src/app.ts` di luar folder `orchestrator/`.\n\nMau gw baca `coordinator.ts` buat ngecek dia sudah handle semua wiring belum?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1273,
+    "durationMs": 17108,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1108,
+    "durationMs": 1520,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Opsional aja biar hasilnya lebih detail atau spesifik. Misalnya butuh data dari lampiran spesifik tanpa baca total percakapan. Kalau cuma butuh ringkas aja, opsi 1 aja lah.",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1348,
+    "durationMs": 1914,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Hanya bisa menjumlahkan yang terbaca: **Rp200.000** (Rp120.000 + Rp80.000).\n\nTotal laporan sebenarnya tidak bisa ditentukan karena 9 halaman lain belum terbaca. Kalau butuh total seluruh PDF, kirim file-nya atau gunakan fitur baca lampiran supaya 10 halaman bisa diproses.",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1223,
+    "durationMs": 3431,
+    "truncated": false
+  }
+]

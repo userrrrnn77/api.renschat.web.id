@@ -35,6 +35,8 @@ import {
 } from "../services/chat/runLifecycle.js";
 import { withReservedSlot } from "../services/chat/turnSlots.js";
 import { admitTurn } from "../services/chat/turnAdmission.js";
+import { MessageFeedbackModel } from "../models/MessageFeedback.js";
+import { MessageRegenerateEventModel } from "../models/MessageRegenerateEvent.js";
 
 const PostMessageBody = z.object({
   requestId: z.uuid().optional(),
@@ -451,6 +453,48 @@ export async function regenerateMessage(
     throw AppError.badRequest("No preceding user message to regenerate from");
   }
 
+  // Phase 4 — regenerate adalah event terpisah. Catat relasi original →
+  // pengganti sebelum pesan dihapus agar feedback yang sudah ada pada
+  // pesan asli tetap tertaut dan dapat diaudit.
+  const newAssistantId = new Types.ObjectId();
+  const now = new Date();
+
+  // Snapshot feedback sebelum delete; kalau ada, tandai sebagai
+  // regeneratedOriginal + supersededBy tanpa menghapus barisnya.
+  const existingFeedback = await MessageFeedbackModel.findOne({
+    userId,
+    messageId: target._id,
+  })
+    .select({ _id: 1 })
+    .lean();
+
+  try {
+    await MessageRegenerateEventModel.create({
+      userId,
+      sessionId: session._id,
+      originalMessageId: target._id,
+      newMessageId: newAssistantId,
+      userMessageId: userMsg._id,
+      at: now,
+    });
+  } catch (err) {
+    // Duplicate regenerate (retry) → baris sudah ada, lanjutkan.
+    if ((err as { code?: number }).code !== 11000) throw err;
+  }
+
+  if (existingFeedback) {
+    await MessageFeedbackModel.updateOne(
+      { _id: existingFeedback._id },
+      {
+        $set: {
+          regeneratedOriginal: true,
+          supersededBy: newAssistantId,
+          updatedAt: now,
+        },
+      },
+    );
+  }
+
   // Hapus target assistant + semua pesan setelahnya (history tail).
   await MessageModel.deleteMany({
     sessionId: session._id,
@@ -477,6 +521,7 @@ export async function regenerateMessage(
     res,
     userId,
     sessionId: session._id,
+    assistantId: newAssistantId,
     userMessageId: userMsg._id,
     text,
     attachmentIds,

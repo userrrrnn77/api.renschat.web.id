@@ -149,6 +149,9 @@ registerTool({
     if (!Types.ObjectId.isValid(a.fileId)) {
       return errorResult("INVALID_ID", "fileId tidak valid");
     }
+    if (ctx.abortSignal.aborted) {
+      return errorResult("ABORTED", "Pembacaan dibatalkan.");
+    }
     const doc = await FileDocModel.findOne({
       _id: a.fileId,
       userId: ctx.userId,
@@ -158,12 +161,48 @@ registerTool({
     if (!doc.mime.startsWith("image/")) {
       return errorResult("NOT_IMAGE", `File bukan gambar (${doc.mime})`);
     }
+    if (doc.status !== "ready") {
+      return errorResult("NOT_READY", `Status file: ${doc.status}`);
+    }
+    if (!doc.storage?.key) {
+      return errorResult(
+        "STORAGE_MISSING",
+        "Bytes file tidak tersedia; minta user upload ulang.",
+      );
+    }
 
     const storage = getStorage();
     const maxBytes = env.MAX_UPLOAD_MB * 1024 * 1024;
     const length = Math.min(doc.size, maxBytes);
-    const bytes = await storage.readBytes(doc.storage.key, length);
+    let bytes: Uint8Array;
+    try {
+      bytes = await storage.readBytes(doc.storage.key, length);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return errorResult("STORAGE_READ_FAILED", msg);
+    }
+    if (ctx.abortSignal.aborted) {
+      return errorResult("ABORTED", "Pembacaan dibatalkan.");
+    }
+    if (!bytes || bytes.length === 0) {
+      return errorResult(
+        "EMPTY_BYTES",
+        "Bytes file kosong; minta user upload ulang.",
+      );
+    }
+
     const answer = await visionQuery(Buffer.from(bytes), a.question);
-    return okResult({ answer });
+    const trimmed = answer.trim();
+    if (!trimmed) {
+      return errorResult(
+        "EMPTY_RESPONSE",
+        "Model vision tidak mengembalikan hasil untuk gambar ini. Coba crop area soal (stem atau opsi) atau tulis opsi yang hilang di chat.",
+      );
+    }
+    return okResult({
+      fileId: String(doc._id),
+      question: a.question,
+      answer: trimmed,
+    });
   },
 });

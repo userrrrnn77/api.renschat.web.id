@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Tree-nya sudah cukup representatif untuk modul inti. Yang belum kelihatan dan biasanya penting buat mutu chat coding:\n\n1. **Rute HTTP / entrypoint** — file yang memasang router (mis. `src/server.ts`, `src/app.ts`, `src/main.ts`, atau `src/http/routes.ts`). Biar bisa lacak `method + path efektif` dari edge sampai handler.\n2. **Konfigurasi provider/model** — file yang mengatur routing model, parameter generation, system prompt assembly (mis. `src/config/model.ts`, `src/llm/provider.ts`, `src/ai/routing.ts`).\n3. **Alur streaming & tool-calling** — implementasi SSE/stream, parsing tool call, eksekusi, dan pengembalian hasil ke client (mis. `src/chat/stream.ts`, `src/orchestrator/toolExecutor.ts`).\n4. **Konteks & retrieval** — pembangunan konteks percakapan, RAG, attachment handling (mis. `src/chat/contextBuilder.ts`, `src/rag/retriever.ts`, `src/attachment/processor.ts`).\n5. **Validasi & guardrail** — schema validasi input, safety filter, rate limit (mis. `src/validation/`, `src/guardrails/`).\n6. **Persistensi session/memory** — penyimpanan history, session memory, file manifest (mis. `src/session/store.ts`, `src/memory/`).\n7. **Error handling & observability** — centralized error handler, logging, tracing (mis. `src/middleware/errorHandler.ts`, `src/observability/`).\n8. **Dependency injection / wiring** — composition root yang merangkai semua modul (mis. `src/di/`, `src/container.ts`).\n\nMau saya buka salah satu file yang sudah kelihatan (mis. `coordinator.ts` atau `fileIntent.ts`) buat cek pola wiring-nya, atau kamu mau tunjukkan entrypoint/router-nya dulu?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1338,
+    "durationMs": 13695,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 917,
+    "durationMs": 1143,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Agar bisa bantu maksimal, biar kita fokus ke satu aja dulu:\n\n1. **Ringkas history** → saya tulis kesimpulan singkat dari history yang kamu maksud (misal: timeline proyek, perubahan besar, dll).\n2. **Ambil chunk lampiran** → saya ekstrak bagian spesifik dari file lampiran yang kamu upload tadi (misal: potongan kode, data, atau teks tertentu).\n\nMau opsi man yang diproses dulu, bre?",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 513,
+    "durationMs": 1897,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Hanya **Rp200.000** yang terbaca dari halaman 1. Total keseluruhan laporan belum bisa ditentukan karena 9 halaman sisanya belum terbaca.\n\nMau saya bantu baca halaman selanjutnya kalau file PDF-nya kamu kirim?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 2592,
+    "durationMs": 5297,
+    "truncated": false
+  }
+]

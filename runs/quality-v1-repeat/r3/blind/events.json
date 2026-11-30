@@ -1,0 +1,32 @@
+[
+  {
+    "caseId": "D3",
+    "side": "baseline",
+    "kind": "empty",
+    "detail": "missing run"
+  },
+  {
+    "caseId": "D5",
+    "side": "baseline",
+    "kind": "empty",
+    "detail": "missing run"
+  },
+  {
+    "caseId": "H1",
+    "side": "baseline",
+    "kind": "empty",
+    "detail": "missing run"
+  },
+  {
+    "caseId": "H2",
+    "side": "baseline",
+    "kind": "empty",
+    "detail": "missing run"
+  },
+  {
+    "caseId": "H3",
+    "side": "baseline",
+    "kind": "empty",
+    "detail": "missing run"
+  }
+]

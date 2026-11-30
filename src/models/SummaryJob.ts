@@ -1,7 +1,12 @@
 // src/models/SummaryJob.ts
 import mongoose, { Schema, Types, type Model } from "mongoose";
 
-export type SummaryJobStatus = "queued" | "running" | "succeeded" | "failed";
+export type SummaryJobStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
 
 export interface ISummaryJobError {
   code: string;
@@ -16,6 +21,11 @@ export interface ISummaryJob {
   leaseOwner?: string | null;
   leaseUntil?: Date | null;
   heartbeatAt?: Date | null;
+  nextAttemptAt?: Date | null;
+  cancelRequestedAt?: Date | null;
+  cancelledAt?: Date | null;
+  lastErrorCode?: string | null;
+  lastErrorClass?: "permanent" | "transient" | null;
   error?: ISummaryJobError;
   queuedAt: Date;
   startedAt?: Date;
@@ -37,7 +47,7 @@ const summaryJobSchema = new Schema<ISummaryJob>(
     sessionId: { type: Types.ObjectId, ref: "Session", required: true },
     status: {
       type: String,
-      enum: ["queued", "running", "succeeded", "failed"],
+      enum: ["queued", "running", "succeeded", "failed", "cancelled"],
       default: "queued",
     },
     attempts: { type: Number, default: 0, min: 0 },
@@ -45,6 +55,15 @@ const summaryJobSchema = new Schema<ISummaryJob>(
     leaseOwner: { type: String, default: null },
     leaseUntil: { type: Date, default: null },
     heartbeatAt: { type: Date, default: null },
+    nextAttemptAt: { type: Date, default: null },
+    cancelRequestedAt: { type: Date, default: null },
+    cancelledAt: { type: Date, default: null },
+    lastErrorCode: { type: String, default: null },
+    lastErrorClass: {
+      type: String,
+      enum: ["permanent", "transient"],
+      default: null,
+    },
     error: { type: errorSchema, default: undefined },
     queuedAt: { type: Date, required: true },
     startedAt: { type: Date, default: undefined },
@@ -55,6 +74,7 @@ const summaryJobSchema = new Schema<ISummaryJob>(
 
 summaryJobSchema.index({ status: 1, queuedAt: 1 });
 summaryJobSchema.index({ status: 1, leaseUntil: 1 });
+summaryJobSchema.index({ status: 1, nextAttemptAt: 1 });
 summaryJobSchema.index(
   { sessionId: 1 },
   {

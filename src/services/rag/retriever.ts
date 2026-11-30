@@ -11,8 +11,22 @@ import {
   classifyPromptComplexity,
   decideRetrieval,
 } from "./promptComplexity.js";
+import { resolveFollowUp } from "./queryRewrite.js";
+import { rerankTopK } from "./reranker.js";
 
 const RRF_K = 60;
+
+// Phase 5 — pola identifier ketat. Lihat docs/phase5-vector-store-decision.md.
+const IDENTIFIER_EXT =
+  "ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|rb|php|swift|ex|exs|zig|cr|nim|ml|mli|hs|vue|svelte|astro|ipynb|md|mdx|json|jsonc|ya?ml|toml|sh|bash|zsh|sql";
+const IDENTIFIER_PATH_RE = new RegExp(
+  `(?:^|[\\s\`'"([])((?:[\\w.-]+\\/)*[\\w.-]+\\.(?:${IDENTIFIER_EXT}))\\b`,
+  "g",
+);
+const IDENTIFIER_ERROR_RE =
+  /\b(?:TS\d{4}|E\d{3,5}|PY\d{4}|C\d{4}|error\[E\d+\]|[A-Z][A-Za-z]+(?:Error|Exception)|ENOENT|BorrowError)\b/g;
+const IDENTIFIER_BACKTICK_RE = /`([a-zA-Z_][\w./:-]{3,120})`/g;
+const IDENTIFIER_LIMIT_MULTIPLIER = 2;
 
 interface RawTextChunk {
   _id: Types.ObjectId;
@@ -64,6 +78,19 @@ async function resolveQueryVec(
   }
 }
 
+export function extractIdentifiers(question: string): string[] {
+  if (!question) return [];
+  const found = new Set<string>();
+  for (const m of question.matchAll(IDENTIFIER_PATH_RE)) {
+    if (m[1]) found.add(m[1]);
+  }
+  for (const m of question.matchAll(IDENTIFIER_ERROR_RE)) found.add(m[0]);
+  for (const m of question.matchAll(IDENTIFIER_BACKTICK_RE)) {
+    if (m[1] && m[1].length >= 4) found.add(m[1]);
+  }
+  return [...found].slice(0, 6);
+}
+
 interface Merged {
   chunkId: Types.ObjectId;
   fileId: Types.ObjectId;
@@ -72,7 +99,83 @@ interface Merged {
   rrf: number;
   inSemantic: boolean;
   inText: boolean;
+  inIdentifier: boolean;
   sim?: number;
+}
+
+export interface RankedChannelItem {
+  chunkId: Types.ObjectId;
+  fileId: Types.ObjectId;
+  idx: number;
+  text: string;
+  sim?: number;
+}
+
+export interface MergeInput {
+  semantic: RankedChannelItem[];
+  text: RankedChannelItem[];
+  identifier: RankedChannelItem[];
+  topK: number;
+  minSim: number;
+  identifierWeight: number;
+}
+
+export function mergeRankedChannels(input: MergeInput): Merged[] {
+  const merged = new Map<string, Merged>();
+
+  const add = (
+    list: RankedChannelItem[],
+    weight: number,
+    marker: "inSemantic" | "inText" | "inIdentifier",
+  ) => {
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const id = String(item.chunkId);
+      const contribution = weight / (RRF_K + i + 1);
+      const existing = merged.get(id);
+      if (existing) {
+        existing.rrf += contribution;
+        existing[marker] = true;
+        if (
+          item.sim !== undefined &&
+          (existing.sim === undefined || item.sim > existing.sim)
+        ) {
+          existing.sim = item.sim;
+        }
+      } else {
+        merged.set(id, {
+          chunkId: item.chunkId,
+          fileId: item.fileId,
+          idx: item.idx,
+          text: item.text,
+          rrf: contribution,
+          inSemantic: marker === "inSemantic",
+          inText: marker === "inText",
+          inIdentifier: marker === "inIdentifier",
+          ...(item.sim !== undefined ? { sim: item.sim } : {}),
+        });
+      }
+    }
+  };
+
+  add(input.semantic, 1, "inSemantic");
+  add(input.text, 1, "inText");
+  add(input.identifier, input.identifierWeight, "inIdentifier");
+
+  const kept: Merged[] = [];
+  for (const m of merged.values()) {
+    const semanticOnlyBelowThreshold =
+      m.inSemantic &&
+      !m.inText &&
+      !m.inIdentifier &&
+      m.sim !== undefined &&
+      m.sim < input.minSim;
+    if (semanticOnlyBelowThreshold) continue;
+    kept.push(m);
+  }
+
+  kept.sort((a, b) => b.rrf - a.rrf);
+  return kept.slice(0, input.topK);
 }
 
 /**
@@ -88,9 +191,29 @@ export async function retrieveRelevantChunks(
 
   const topK = opts.topK ?? env.RAG_TOP_K;
   const minSim = opts.minSim ?? env.RAG_MIN_SIM;
+  const identifierWeight = env.RAG_IDENTIFIER_WEIGHT;
   const baseFilter = buildBaseFilter(opts);
 
-  // 1. Semantic
+  // 1. Phase 5 — query rewriting (opt-in). Resolve "yang kedua" dkk ke
+  // nama lampiran sebelumnya. `rewrite.question` dipakai KHUSUS untuk
+  // identifier extraction; embedding tetap memakai query asli agar
+  // tidak mencemari distribusi vektor.
+  let identifierQuery = question;
+  let rewriteReason: "ordinal_attachment" | "none" = "none";
+  if (env.RAG_QUERY_REWRITE_ENABLED && opts.history && opts.history.length > 0) {
+    try {
+      const rw = await resolveFollowUp(question, opts.history);
+      if (rw.reason !== "none") {
+        identifierQuery = rw.question;
+        rewriteReason = rw.reason;
+      }
+    } catch (err) {
+      logger.debug({ err }, "query rewrite failed; using original question");
+    }
+  }
+  if (opts.signal?.aborted) return [];
+
+  // 2. Semantic
   const queryVec = await resolveQueryVec(question, opts);
   const semanticRanked: Array<{
     chunkId: Types.ObjectId;
@@ -120,7 +243,8 @@ export async function retrieveRelevantChunks(
 
   if (opts.signal?.aborted) return [];
 
-  // 2. Text search
+  // 3. Text search — pertahankan query asli (lexical fallback saat
+  // embedding unavailable).
   let textRanked: RawTextChunk[] = [];
   try {
     textRanked = (await ChunkModel.find(
@@ -145,65 +269,63 @@ export async function retrieveRelevantChunks(
     );
   }
 
-  // 3. RRF merge
-  const merged = new Map<string, Merged>();
+  // 4. Identifier exact match (Phase 5). Batas: 6 token, topK×2.
+  let identifierRanked: RawTextChunk[] = [];
+  const identifiers = extractIdentifiers(identifierQuery);
+  if (identifiers.length > 0 && !opts.signal?.aborted) {
+    try {
+      const escaped = identifiers
+        .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("|");
+      identifierRanked = (await ChunkModel.find({
+        ...baseFilter,
+        text: new RegExp(escaped, "i"),
+      })
+        .select({ fileId: 1, idx: 1, text: 1 })
+        .sort({ _id: -1 })
+        .limit(topK * IDENTIFIER_LIMIT_MULTIPLIER)
+        .lean()) as unknown as RawTextChunk[];
+    } catch (err) {
+      logger.debug({ err }, "identifier search failed; continuing");
+    }
+  }
 
-  for (let i = 0; i < semanticRanked.length; i++) {
-    const s = semanticRanked[i];
-    const id = String(s.chunkId);
-    merged.set(id, {
+  if (opts.signal?.aborted) return [];
+
+  // 5. Weighted RRF merge.
+  const merged = mergeRankedChannels({
+    semantic: semanticRanked.map((s) => ({
       chunkId: s.chunkId,
       fileId: s.fileId,
       idx: s.idx,
       text: s.text,
-      rrf: 1 / (RRF_K + i + 1),
-      inSemantic: true,
-      inText: false,
       sim: s.sim,
-    });
-  }
+    })),
+    text: textRanked.map((t) => ({
+      chunkId: t._id,
+      fileId: t.fileId,
+      idx: t.idx,
+      text: t.text,
+    })),
+    identifier: identifierRanked.map((t) => ({
+      chunkId: t._id,
+      fileId: t.fileId,
+      idx: t.idx,
+      text: t.text,
+    })),
+    topK,
+    minSim,
+    identifierWeight,
+  });
 
-  for (let i = 0; i < textRanked.length; i++) {
-    const t = textRanked[i];
-    const id = String(t._id);
-    const existing = merged.get(id);
-    const contribution = 1 / (RRF_K + i + 1);
-    if (existing) {
-      existing.rrf += contribution;
-      existing.inText = true;
-    } else {
-      merged.set(id, {
-        chunkId: t._id,
-        fileId: t.fileId,
-        idx: t.idx,
-        text: t.text,
-        rrf: contribution,
-        inSemantic: false,
-        inText: true,
-      });
-    }
-  }
-
-  // 4. Filter: buang semantic-only di bawah minSim. Both & text-only tetap.
-  const kept: Merged[] = [];
-  for (const m of merged.values()) {
-    const semanticOnlyBelowThreshold =
-      m.inSemantic && !m.inText && m.sim !== undefined && m.sim < minSim;
-    if (semanticOnlyBelowThreshold) continue;
-    kept.push(m);
-  }
-
-  kept.sort((a, b) => b.rrf - a.rrf);
-  const top = kept.slice(0, topK);
-
-  // 5. Join nama file
-  const fileIds = [...new Set(top.map((c) => String(c.fileId)))];
+  // 6. Join nama file.
+  const fileIds = [...new Set(merged.map((c) => String(c.fileId)))];
   const fileDocs = await FileDocModel.find({ _id: { $in: fileIds } })
     .select({ _id: 1, name: 1 })
     .lean();
   const nameMap = new Map(fileDocs.map((d) => [String(d._id), d.name]));
 
-  return top.map((m) => ({
+  let final: RetrievedChunk[] = merged.map((m) => ({
     chunkId: String(m.chunkId),
     fileId: String(m.fileId),
     fileName: nameMap.get(String(m.fileId)) ?? "unknown",
@@ -212,8 +334,71 @@ export async function retrieveRelevantChunks(
     ...(m.sim !== undefined ? { sim: m.sim } : {}),
     rrf: m.rrf,
     source:
-      m.inSemantic && m.inText ? "both" : m.inSemantic ? "semantic" : "text",
+      m.inSemantic && (m.inText || m.inIdentifier)
+        ? "both"
+        : m.inSemantic
+          ? "semantic"
+          : "text",
   }));
+
+  // 7. Phase 5 — reranker top-k berbatas (opt-in, default off).
+  let reranked = false;
+  if (
+    env.RAG_RERANK_ENABLED &&
+    final.length > topK &&
+    !opts.signal?.aborted
+  ) {
+    const candidates = final.slice(
+      0,
+      Math.max(topK, env.RAG_RERANK_CANDIDATES),
+    );
+    const start = Date.now();
+    try {
+      final = await rerankTopK({
+        question,
+        candidates,
+        topK,
+        model: env.MODEL_FAST,
+        signal: opts.signal,
+        timeoutMs: env.RAG_RERANK_TIMEOUT_MS,
+      });
+      reranked = true;
+    } catch (err) {
+      logger.debug({ err }, "reranker failed; keeping RRF order");
+    }
+    logger.info(
+      {
+        metric: "rag.rerank.v1",
+        sessionId: String(opts.sessionId),
+        candidates: candidates.length,
+        topK,
+        latencyMs: Date.now() - start,
+        reranked,
+      },
+      "rag rerank",
+    );
+  }
+
+  // 8. Phase 5 — metrik retrieval untuk benchmark produksi.
+  logger.info(
+    {
+      metric: "rag.retrieve.v1",
+      sessionId: String(opts.sessionId),
+      queryRewrite: rewriteReason,
+      identifiersExtracted: identifiers.length,
+      semanticHits: semanticRanked.length,
+      textHits: textRanked.length,
+      identifierHits: identifierRanked.length,
+      finalTop: final.length,
+      topK,
+      minSim,
+      identifierWeight,
+      reranked,
+    },
+    "rag retrieve",
+  );
+
+  return final;
 }
 
 export function shouldRetrieve(input: {

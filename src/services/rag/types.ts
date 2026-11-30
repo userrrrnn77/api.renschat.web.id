@@ -22,6 +22,16 @@ export interface RetrieveOptions {
   /** Promise pre-embed (Phase 3). Null = text-only. */
   queryVec?: Promise<number[] | null>;
   signal?: AbortSignal;
+  /**
+   * Phase 5 — history ringkas untuk query rewriting follow-up.
+   * Hanya dipakai saat `env.RAG_QUERY_REWRITE_ENABLED`. Field minimal
+   * agar tidak mengikat ke tipe internal orchestrator.
+   */
+  history?: Array<{
+    role: "user" | "assistant";
+    text: string;
+    attachmentIds?: string[];
+  }>;
 }
 
 export interface SourcePayload {

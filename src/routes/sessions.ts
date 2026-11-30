@@ -16,6 +16,11 @@ import {
   getTurn,
   replayTurn,
 } from "../controllers/messagesController.js";
+import {
+  upsertMessageFeedback,
+  withdrawMessageFeedback,
+  getMessageFeedback,
+} from "../controllers/feedbackController.js";
 import { messageLimiter } from "../middleware/rateLimit.js";
 
 export const sessionsRouter = Router();
@@ -34,4 +39,15 @@ sessionsRouter.post(
   messageLimiter,
   regenerateMessage,
 );
+sessionsRouter.put(
+  "/:id/messages/:msgId/feedback",
+  messageLimiter,
+  upsertMessageFeedback,
+);
+sessionsRouter.delete(
+  "/:id/messages/:msgId/feedback",
+  messageLimiter,
+  withdrawMessageFeedback,
+);
+sessionsRouter.get("/:id/messages/:msgId/feedback", getMessageFeedback);
 sessionsRouter.post("/:id/respond", messageLimiter, respondClarification);

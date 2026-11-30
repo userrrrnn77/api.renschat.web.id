@@ -83,12 +83,20 @@ import {
   FileAction,
   resolveFileFollowUp,
 } from "../chat/fileIntent.js";
+import { isNewImageRequestPrompt } from "../chat/imageIntent.js";
 import { listCommandNames } from "../tools/terminal/registry.js";
 import {
   buildIdentityAnswer,
   detectDirectIdentityQuestion,
 } from "../chat/identity.js";
 import { listNotes } from "../chat/memory.service.js";
+import { ProjectModel } from "../../models/Project.js";
+import {
+  runWithFallback,
+  resolveFallbackModels,
+} from "./runWithFallback.js";
+import { isFallbackEligible } from "../llm/errorClassify.js";
+import { getFlag } from "../flags/runtimeFlags.js";
 
 const LEGAL: Record<Phase, Phase[]> = {
   IDLE: ["CLARIFYING", "RETRIEVING", "GENERATING", "DONE", "ABORTED", "ERROR"],
@@ -319,23 +327,35 @@ function findReferencedAttachments(
   history: BoundedHistoryRow[],
   messageId: string,
 ): string[] {
-  const row = history.find((h) => String(h._id) === messageId);
-  if (!row) return [];
-  const ids = Array.isArray(row.attachmentIds) ? row.attachmentIds : [];
-  return [
-    ...new Set(ids.map(String).filter((id) => /^[a-f0-9]{24}$/i.test(id))),
-  ];
+  const idx = history.findIndex((h) => String(h._id) === messageId);
+  if (idx < 0) return [];
+  const target = history[idx];
+
+  const collectIds = (row: BoundedHistoryRow): string[] => {
+    const ids = Array.isArray(row.attachmentIds) ? row.attachmentIds : [];
+    return [
+      ...new Set(ids.map(String).filter((id) => /^[a-f0-9]{24}$/i.test(id))),
+    ];
+  };
+
+  const own = collectIds(target);
+  if (own.length > 0) return own;
+  if (target.role !== "assistant") return [];
+
+  // Phase 2: reply ke pesan assistant → pakai lampiran user yang
+  // memicunya, karena assistant tidak menyimpan attachmentIds.
+  for (let i = idx - 1; i >= 0; i--) {
+    const m = history[i];
+    if (m.role === "user") return collectIds(m);
+    if (m.role === "assistant") break;
+  }
+  return [];
 }
 
-function collectReferenceAttachmentIds(
-  history: BoundedHistoryRow[],
-  currentInstruction: string,
-): string[] {
-  const trimmed = currentInstruction.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 48) return [];
+function isShortFollowUpText(trimmed: string): boolean {
+  if (!trimmed) return false;
   const normalized = trimmed.replace(/[?!.,]+$/g, "").replace(/\s+/g, " ");
-  if (!normalized) return [];
-
+  if (!normalized) return false;
   const exact = new Set([
     "ha",
     "hah",
@@ -354,13 +374,43 @@ function collectReferenceAttachmentIds(
     "maksud kamu",
     "yang mana",
   ]);
-  const shortFollowUp =
+  return (
     exact.has(normalized) ||
     (normalized.length <= 16 &&
       /^(ha+|hah+|apa|itu|lanjut|terus|kok|gimana|kenapa|eh|jadi)\b/.test(
         normalized,
-      ));
-  if (!shortFollowUp) return [];
+      ))
+  );
+}
+
+function isRecheckIntentText(trimmed: string): boolean {
+  if (!trimmed) return false;
+  const patterns = [
+    /\bcek\s+(?:ulang|lagi)\b/,
+    /\bperiksa\s+(?:ulang|lagi|kembali)\b/,
+    /\bre-?check\b/,
+    /\bdouble[- ]?check\b/,
+    /\bbaca\s+(?:lagi|ulang)\b/,
+    /\bliat\s+(?:lagi|ulang)\b/,
+    /\b(?:verify|check)\s+again\b/,
+  ];
+  return patterns.some((re) => re.test(trimmed));
+}
+
+function collectReferenceAttachmentIds(
+  history: BoundedHistoryRow[],
+  currentInstruction: string,
+  hasCurrentAttachments: boolean,
+): { ids: string[]; isRecheck: boolean } {
+  // Phase 2: lampiran turn ini menang atas rujukan lampau.
+  if (hasCurrentAttachments) return { ids: [], isRecheck: false };
+
+  const trimmed = currentInstruction.trim().toLowerCase();
+  if (!trimmed) return { ids: [], isRecheck: false };
+
+  const recheck = isRecheckIntentText(trimmed);
+  const short = isShortFollowUpText(trimmed);
+  if (!recheck && !short) return { ids: [], isRecheck: false };
 
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const m = history[i];
@@ -370,9 +420,13 @@ function collectReferenceAttachmentIds(
           .map((id) => String(id))
           .filter((id) => /^[a-f0-9]{24}$/i.test(id))
       : [];
-    if (ids.length > 0) return [...new Set(ids)];
+    if (recheck && ids.length === 0) continue;
+    if (ids.length > 0) {
+      return { ids: [...new Set(ids)], isRecheck: recheck };
+    }
+    if (!recheck) return { ids: [], isRecheck: false };
   }
-  return [];
+  return { ids: [], isRecheck: false };
 }
 
 async function saveAssistantMessage(
@@ -582,8 +636,24 @@ async function executeTurn(
       : text
   ).trim();
   const replyRef = parseReplyWrapper(text);
+  // Phase 2 — regenerate: user minta jawaban baru untuk prompt yang sama.
+  // Cache harus di-bypass dan asumsi jawaban sebelumnya tidak diwariskan.
+  const isRegenerate =
+    /^(?:(?:tolong|coba|please|bantu)\s+)*(?:regenerate|ulangi(?:\s+jawaban)?|coba\s+lagi|ulang\s+jawaban|respon\s+ulang)\b/i.test(
+      earlyInstruction.trim(),
+    );
   const pureAttachmentListIntent =
     attachmentIds.length > 0 && isPureAttachmentListIntent(earlyInstruction);
+  const referenceInfo = replyRef
+    ? {
+        ids: [] as string[],
+        isRecheck: false,
+      }
+    : { ids: [] as string[], isRecheck: false };
+  // Placeholder; result final dihitung setelah history ter-load (lihat
+  // di bawah setelah Stage A). Nilai awal kosong agar referensi manifest
+  // bisa diperbarui tanpa duplikasi.
+  void referenceInfo;
 
   const textOnlyComplexity = env.RAG_SMART_EMBEDDING
     ? classifyPromptComplexity({ text, attachmentIds })
@@ -619,11 +689,30 @@ async function executeTurn(
   if (!session) throw AppError.notFound();
   if (!user) throw AppError.unauthorized();
 
+  // Phase 8A — project scope. Null bila sesi lama tanpa projectId
+  // atau project sudah dihapus/diarsip. Tidak memblok jalur sesi.
+  const project = session.projectId
+    ? await ProjectModel.findOne({
+        _id: session.projectId,
+        userId,
+        archived: false,
+      }).lean()
+    : null;
+
   // Lampiran reply yang dirujuk ikut disertakan di manifest agar file
   // aktif dan file referensi tidak terpotong batas baca file.
-  const referenceAttachmentIds = replyRef
-    ? findReferencedAttachments(history, replyRef.messageId)
-    : collectReferenceAttachmentIds(history, earlyInstruction);
+  const refInfo = replyRef
+    ? {
+        ids: findReferencedAttachments(history, replyRef.messageId),
+        isRecheck: false,
+      }
+    : collectReferenceAttachmentIds(
+        history,
+        earlyInstruction,
+        attachmentIds.length > 0,
+      );
+  const referenceAttachmentIds = refInfo.ids;
+  const isRecheck = refInfo.isRecheck;
   const mustIncludeFileIds = Array.from(
     new Set([
       ...attachmentIds.map(String),
@@ -941,17 +1030,12 @@ async function executeTurn(
 
     // ── Clarification detection ─────────────────────────────────────
     let augmentedText = text;
-    const mediaNoun =
-      /\b(gambar|foto|poster|ilustrasi|logo|video|animasi|klip|image|picture|photo|illustration|clip|animation)\b/i;
-    const mediaAction =
-      /\b(buat(?:kan|in)?|bikin(?:kan|in)?|gambarkan|animasikan|edit|ubah|gabung(?:kan|in)?|generate|draw|create|animate|combine)\b/i;
-
+    // Phase 1 — deteksi permintaan gambar baru yang lebih ketat.
+    // Kata "gambar" saja tidak cukup; harus ada niat membuat baru.
     const explicitMediaMode =
       plan.mode === "image" ||
       plan.mode === "video" ||
-      (!pdfPlacement &&
-        mediaAction.test(text) &&
-        (mediaNoun.test(text) || plan.referenceImageIds.length > 0));
+      (!pdfPlacement && isNewImageRequestPrompt(instruction));
     const question =
       explicitMediaMode || pdfPlacement
         ? null
@@ -1125,7 +1209,7 @@ async function executeTurn(
     const selectedNotes = selectNotes(memoryNotes, augmentedText, {
       sessionId: sessionId.toString(),
     });
-    const { messages, reference, overBudget } = await buildContext({
+    const contextMeta = await buildContext({
       session: { summary: session.summary ?? "" },
       user: {
         timezone: user.timezone,
@@ -1134,6 +1218,24 @@ async function executeTurn(
         styleProfile:
           (user.styleProfile as PersistedStyleProfile | undefined) ?? undefined,
       },
+      ...(project
+        ? {
+            project: {
+              projectId: String(project._id),
+              name: project.name,
+              ...(project.stack?.length
+                ? { stack: project.stack }
+                : {}),
+              ...(project.runtime ? { runtime: project.runtime } : {}),
+              ...(project.instructions?.length
+                ? { instructions: project.instructions }
+                : {}),
+              ...(project.knownScope?.length
+                ? { knownScope: project.knownScope }
+                : {}),
+            },
+          }
+        : {}),
       replyRef,
       history: history.map((m) => ({
         _id: m._id,
@@ -1159,6 +1261,8 @@ async function executeTurn(
       ...(extraSystemMessages.length > 0 ? { extraSystemMessages } : {}),
     });
 
+    const { messages, reference, overBudget } = contextMeta;
+
     if (reference) {
       logger.info(
         {
@@ -1179,8 +1283,22 @@ async function executeTurn(
           runId: messageId.toString(),
           sessionId: sessionId.toString(),
           target: env.TURN_CONTEXT_TOKEN_TARGET,
+          layerBudget: contextMeta.layerBudget,
+          layerUsage: contextMeta.layerUsage,
+          layerTruncations: contextMeta.layerTruncations,
         },
         "context estimate exceeds budget",
+      );
+    } else if (contextMeta.layerTruncations.length > 0) {
+      logger.debug(
+        {
+          runId: messageId.toString(),
+          sessionId: sessionId.toString(),
+          layerBudget: contextMeta.layerBudget,
+          layerUsage: contextMeta.layerUsage,
+          layerTruncations: contextMeta.layerTruncations,
+        },
+        "context layer truncation",
       );
     }
 
@@ -1194,7 +1312,13 @@ async function executeTurn(
     });
 
     logger.info(
-      { sessionId: sessionId.toString(), harness },
+      {
+        sessionId: sessionId.toString(),
+        harness,
+        // Phase 2: alasan singkat dan budget aktual selalu dicatat.
+        routingReason: harness.reason,
+        routingBudget: harness.budget,
+      },
       "harness decision",
     );
 
@@ -1341,7 +1465,12 @@ async function executeTurn(
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
-      !terminalIntent
+      !terminalIntent &&
+      // Fase 2: turn "cek lagi" harus fresh; jangan ambil jawaban lama
+      // yang sudah terbukti keliru pada gambar yang sama.
+      !isRecheck &&
+      // Phase 2: regenerate minta jawaban baru, bukan cache.
+      !isRegenerate
     ) {
       const historyFingerprint = fingerprintString(
         history
@@ -1349,7 +1478,17 @@ async function executeTurn(
           .map((m) => `${String(m._id)}:${m.status}:${blocksToText(m.blocks)}`)
           .join("\n"),
       );
-      const summaryFingerprint = fingerprintString(session.summary ?? "");
+      // Phase 8A — sertakan identitas & mtime project di fingerprint
+      // summary, sehingga update project otomatis menghasilkan cache
+      // key baru. Tidak menambah parameter `buildCacheKey`.
+      const projectFingerprint = project
+        ? fingerprintString(
+            `${String(project._id)}:${project.updatedAt.toISOString()}`,
+          )
+        : "none";
+      const summaryFingerprint = fingerprintString(
+        `${session.summary ?? ""}\u0000${projectFingerprint}`,
+      );
       const attachmentFingerprint = fingerprintString(attachmentIds.join(","));
       const filesFingerprint = fingerprintString(
         files
@@ -1458,6 +1597,10 @@ async function executeTurn(
     if (
       env.SEMANTIC_CACHE_ENABLED &&
       env.EMBEDDING_ENABLED &&
+      // Phase 8A — semantic cache tidak di-key pada project. Saat
+      // projectId diset, lewati lookup agar preferensi project tidak
+      // diambil dari jawaban lintas-project.
+      !session.projectId &&
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
@@ -1560,19 +1703,26 @@ async function executeTurn(
       fileAction || explicitMediaMode ? env.MODEL_MAIN : harness.model;
     selectedModel(selected, false);
 
-    const result = await runAgent({
-      messages,
-      ...(fileAction ? { fileAction } : {}),
-      ...(fileAction === "create_file"
-        ? {
-            requestedFileNames: followUpSuggestedName
-              ? [followUpSuggestedName]
-              : requestedFiles(text),
-          }
-        : {}),
-      ...(fileActionOverride ? { fileActionOverride } : {}),
-      ...(terminalIntent ? { terminalIntent } : {}),
-      tools: buildToolDefinitions(plan.allowedMediaTools).filter(
+    // Phase 1: paksa generate_image saat terdeteksi permintaan gambar baru
+    // dan tool-nya tersedia. Model tidak boleh mengarang marker/teks saja.
+    const forceImageTool =
+      explicitMediaMode &&
+      !fileAction &&
+      plan.allowedMediaTools.has("generate_image");
+
+    // ── Phase 7 — runtime flag & model fallback ────────────────────
+    // Flag dibaca SEKALI di awal turn. Job yang sedang berjalan tidak
+    // re-read; job baru (turn berikutnya) baca ulang (perilaku jelas).
+    const fallbackRuntimeOverride = await getFlag<boolean>(
+      "FALLBACK_ENABLED",
+    );
+    const fallbackActive =
+      typeof fallbackRuntimeOverride === "boolean"
+        ? fallbackRuntimeOverride
+        : env.FALLBACK_ENABLED;
+
+    const hasTools =
+      buildToolDefinitions(plan.allowedMediaTools).filter(
         (tool) =>
           !pdfPlacement ||
           ![
@@ -1581,36 +1731,136 @@ async function executeTurn(
             "generate_video_python",
             "generate_pdf",
           ].includes(tool.function.name),
+      ).length > 0;
+    const hasVision = attachmentIds.some((id) =>
+      files.some(
+        (f) => String(f._id) === id && f.mime.startsWith("image/"),
       ),
-      userId,
-      sessionId,
-      messageId,
-      model: selected,
-      reasoning: harness.reasoning,
-      maxTokens: harness.maxTokens,
-      emitter,
-      sseSend,
-      callbacks: {
-        onToolStart: (callId, name) => {
-          tools.start(callId, name);
-          sseSend("tool.start", { callId, name });
-        },
-        onToolEnd: (callId, ok, summary, toolErrorCode) => {
-          tools.end(callId, ok, toolErrorCode);
-          sseSend("tool.end", { callId, ok, summary });
-        },
+    );
+
+    let anyToolStarted = false;
+    let sawBlockEvent = false;
+    const trackedSseSend = (event: string, data: unknown): void => {
+      if (
+        event === "block.start" ||
+        event === "block.end" ||
+        event === "block.delta"
+      ) {
+        sawBlockEvent = true;
+      }
+      sseSend(event, data);
+    };
+
+    const primaryModel = selected;
+    const fallbackModels = fallbackActive
+      ? resolveFallbackModels(primaryModel, { hasTools, hasVision })
+      : [];
+
+    const agentFallback = await runWithFallback({
+      primary: primaryModel,
+      fallbacks: fallbackModels,
+      isEligible: isFallbackEligible,
+      hasEmittedOutput: () =>
+        emitter.blocks.length > 0 || anyToolStarted || sawBlockEvent,
+      execute: async (model) => {
+        if (model !== primaryModel) {
+          selectedModel(model, false);
+          logger.warn(
+            {
+              runId: messageId.toString(),
+              sessionId: sessionId.toString(),
+              from: primaryModel,
+              to: model,
+            },
+            "model fallback engaged",
+          );
+        }
+        return runAgent({
+          messages,
+          ...(forceImageTool
+            ? { requiredMediaTool: "generate_image" as const }
+            : {}),
+          ...(fileAction ? { fileAction } : {}),
+          ...(fileAction === "create_file"
+            ? {
+                requestedFileNames: followUpSuggestedName
+                  ? [followUpSuggestedName]
+                  : requestedFiles(text),
+              }
+            : {}),
+          ...(fileActionOverride ? { fileActionOverride } : {}),
+          ...(terminalIntent ? { terminalIntent } : {}),
+          tools: buildToolDefinitions(plan.allowedMediaTools).filter(
+            (tool) =>
+              !pdfPlacement ||
+              ![
+                "generate_image",
+                "generate_video_cosmos",
+                "generate_video_python",
+                "generate_pdf",
+              ].includes(tool.function.name),
+          ),
+          userId,
+          sessionId,
+          messageId,
+          model,
+          reasoning: harness.reasoning,
+          maxTokens: harness.maxTokens,
+          emitter,
+          sseSend: trackedSseSend,
+          callbacks: {
+            onToolStart: (callId, name) => {
+              anyToolStarted = true;
+              tools.start(callId, name);
+              trackedSseSend("tool.start", { callId, name });
+            },
+            onToolEnd: (callId, ok, summary, toolErrorCode) => {
+              tools.end(callId, ok, toolErrorCode);
+              trackedSseSend("tool.end", { callId, ok, summary });
+            },
+          },
+          signal,
+          allowedTools: plan.allowedMediaTools,
+          generation: plan,
+          resolveMediaAspect: createAspectResolver(
+            instruction,
+            generation?.video?.aspect,
+            history,
+            (q) => askClarification(q, "GENERATING"),
+          ),
+          askClarification: (q) => askClarification(q, "GENERATING"),
+        });
       },
       signal,
-      allowedTools: plan.allowedMediaTools,
-      generation: plan,
-      resolveMediaAspect: createAspectResolver(
-        text,
-        generation?.video?.aspect,
-        history,
-        (q) => askClarification(q, "GENERATING"),
-      ),
-      askClarification: (q) => askClarification(q, "GENERATING"),
+      deadlineMs: env.FALLBACK_DEADLINE_MS,
+      onFallback: (from, to, err) => {
+        logger.warn(
+          {
+            runId: messageId.toString(),
+            from,
+            to,
+            errName: err instanceof Error ? err.name : "unknown",
+            status: (err as { status?: number }).status,
+          },
+          "fallback triggered",
+        );
+      },
     });
+
+    if (agentFallback.usedFallback) {
+      logger.info(
+        {
+          metric: "fallback.outcome.v1",
+          runId: messageId.toString(),
+          sessionId: sessionId.toString(),
+          chain: agentFallback.attempts.map((a) => a.model),
+          reason: "provider_transient_error",
+        },
+        "fallback outcome",
+      );
+    }
+
+    const result = agentFallback.value;
 
     tools.flush(result.aborted ? "TURN_ABORTED" : "TOOL_NOT_COMPLETED");
     finalStatus = result.aborted ? "aborted" : result.error ? "error" : "done";
@@ -1657,6 +1907,9 @@ async function executeTurn(
     if (
       env.SEMANTIC_CACHE_ENABLED &&
       env.EMBEDDING_ENABLED &&
+      // Phase 8A — samakan dengan syarat lookup; jangan tulis ke
+      // semantic cache saat project scope aktif.
+      !session.projectId &&
       finalStatus === "done" &&
       !wasTruncated &&
       result.toolCalls.length === 0 &&

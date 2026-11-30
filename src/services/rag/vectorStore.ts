@@ -10,7 +10,11 @@ import {
   type ScoredVector,
 } from "./vectorMath.js";
 
-const EMBEDDING_SCAN_LIMIT = 2000;
+// Phase 5 — scan limit bisa diatur via env untuk benchmark sebelum
+// memutuskan migrasi vector store. Default tetap 2000. Biaya RAM
+// per source = scanLimit × EMBEDDING_DIM × 8 byte (dengan default
+// saat ini 4096 dim ≈ 65 MB/source).
+const EMBEDDING_SCAN_LIMIT = env.RAG_VECTOR_SCAN_LIMIT;
 
 export interface VectorSearchResult {
   chunkId: Types.ObjectId;
@@ -141,6 +145,14 @@ class MongoVectorStore implements VectorStore {
       estimateVectorBytes(vectorCandidates.length, env.EMBEDDING_DIM) +
       estimateVectorBytes(legacyCandidates.length, env.EMBEDDING_DIM);
 
+    // Phase 5 — surface kapan scan limit benar-benar memotong kandidat.
+    // Kalau `scanLimitHit` sering true di produksi, recall untuk chunk
+    // lama turun. Lihat docs/phase5-vector-store-decision.md untuk
+    // analisis dan opsi mitigasi (tanpa migrasi wajib).
+    const scanLimitHit =
+      vectorCandidates.length >= EMBEDDING_SCAN_LIMIT ||
+      legacyCandidates.length >= EMBEDDING_SCAN_LIMIT;
+
     logger.info(
       {
         metric: "rag.vector.search.v1",
@@ -151,6 +163,7 @@ class MongoVectorStore implements VectorStore {
         latencyMs,
         returned: results.length,
         scanLimit: EMBEDDING_SCAN_LIMIT,
+        scanLimitHit,
         embeddingModel: env.EMBEDDING_MODEL,
         dimension: env.EMBEDDING_DIM,
       },

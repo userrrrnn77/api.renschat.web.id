@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Dari tree yang kamu tunjukkin, struktur src sudah rapi dengan pemisahan domain yang jelas (harness, rag, chat, orchestrator). Tapi untuk **kualitas chat coding**, ada beberapa area yang biasanya jadi *blind spot* dan belum terlihat dari 4 file itu:\n\n**1. Retrieval / Context Assembly** — `src/rag/promptComplexity.ts` ada, tapi biasanya butuh:\n- `retriever.ts` / `vectorStore.ts` — embedding, similarity search, hybrid search (BM25 + vector)\n- `contextBuilder.ts` — ranking, deduplication, token budgeting, citation mapping\n- `queryRewriter.ts` — query expansion, HyDE, step-back prompting\n\n**2. Streaming & Token Management** — `coordinator.ts` orchestrate, tapi butuh:\n- `streamManager.ts` — backpressure, cancellation, partial render\n- `tokenBudget.ts` — context window accounting, sliding window, summarization trigger\n\n**3. Tool/Function Calling Runtime** — `fileIntent.ts` cuma deteksi intent, butuh:\n- `toolRegistry.ts` — schema registration, validation, permissions\n- `toolExecutor.ts` — sandbox, timeout, retry, result formatting\n- `approvalGate.ts` — human-in-the-loop untuk destructive ops\n\n**4. Code-Specific Intelligence** — belum terlihat:\n- `symbolIndex.ts` / `astIndex.ts` — definisi, referensi, call graph\n- `diffEngine.ts` — unified diff apply, conflict detection\n- `testRunner.ts` — run related tests, capture output, feed back ke loop\n\n**5. Conversation Memory** — `harness.ts` mungkin handle ini, tapi biasanya pisah:\n- `sessionStore.ts` — persist, branch, fork, rewind\n- `summaryEngine.ts` — recursive summarization, salient fact extraction\n\n**6. Guardrails & Safety** —\n- `piiScrubber.ts`, `secretDetector.ts`, `policyEnforcer.ts`\n\n---\n\n**Quick litmus test**: coba search di codebase:\n```bash\nrg \"vectorStore|retriever|embedding\" src/\nrg \"toolExecutor|toolRegistry|sandbox\" src/\nrg \"symbolIndex|astIndex|callGraph\" src/\nrg \"sessionStore|summaryEngine\" src/\n```\n\nKalo hasilnya kosong/kurang — itu *gap*-nya. Mau gw bantu prioritin mana yang paling *high leverage* buat use case kamu?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1379,
+    "durationMs": 23669,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1038,
+    "durationMs": 1040,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Maksud fungsi \"ambil chunk lampiran\" itu untuk mengekstrak atau membaca bagian tertentu dari file lampiran yang pernah dibagikan tadi. Biasanya dipakai kalo butuh data spesifik dari file tadi tanpa baca semua isinya.\n\nJadi misal: user punya file beribu halaman, tapi butuh cuma 2-3 paragraf tertentu. Fungsi chunk itu bisa mengambil potongan itu aja.\n\nKalau nanti mau jalanin, bisa minta langsung \"ambil chunk lampiran dari file X\" atau kasih tahu mau ambil bagian mulai dari line berapa sampai line berapa.",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 493,
+    "durationMs": 1507,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Hanya bisa menghitung dari data yang terbaca: **Rp200.000** (Rp120.000 + Rp80.000).\n\nTotal laporan sebenarnya tidak bisa ditentukan sebelum 9 halaman lain dibaca. Mau saya baca sisa halaman PDF-nya?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1247,
+    "durationMs": 3662,
+    "truncated": false
+  }
+]

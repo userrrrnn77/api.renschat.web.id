@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Berikut analisis kualitas dari keempat file tersebut berdasarkan fokus **chat coding** (context retrieval, intent classification, orchestration, dan prompt engineering):\n\n---\n\n### 1. `src/harness/harness.ts` — **Evaluasi & Regression (Kritis)**\n**Fungsi**: Harness evaluasi kualitas jawaban (golden set, scoring, regression detection).  \n**Yang kurang untuk kualitas chat coding**:\n- **Tidak ada evaluasi khusus coding**: Metrik umumnya `accuracy`/`f1` — butuh metrik coding: *compilation success*, *test pass rate*, *API correctness*, *edit distance ke expected patch*.\n- **Tidak ada golden set coding**: Butuh fixture: `(user_query, repo_context, expected_patch_or_answer)`.\n- **Tidak ada CI gate**: Harus bisa jalan di CI, gagal kalau regression > threshold.\n- **Tidak ada ablation per komponen**: Bisa isolasi error dari `retrieval` vs `prompt` vs `orchestrator`.\n\n**Tambahkan**:\n```ts\n// harness.ts — interface minimal coding eval\ninterface CodingCase {\n  id: string\n  query: string\n  repoSnapshot: string // atau path ke fixture repo\n  expected: {\n    filesChanged: string[]\n    patch?: string // unified diff\n    testsToRun?: string[]\n  }\n  metadata: { language: string; framework?: string; difficulty: 'easy'|'med'|'hard' }\n}\n\ninterface CodingMetrics {\n  compilationRate: number\n  testPassRate: number\n  patchF1: number // token-level F1 vs expected patch\n  latencyP95: number\n}\n```\n\n---\n\n### 2. `src/rag/promptComplexity.ts` — **Prompt Engineering (Kritis)**\n**Fungsi**: Menghitung kompleksitas prompt / memilih strategi prompt.  \n**Yang kurang untuk kualitas chat coding**:\n- **Tidak ada *code-aware* complexity signals**: Butuh sinyal: `AST node count`, `cyclomatic complexity`, `dependency depth`, `symbol reference count`, `file type (test/config/impl)`.\n- **Tidak ada *token budget allocation* per komponen**: Harus output budget untuk `system_prompt`, `retrieved_context`, `user_query`, `few_shot`, `scratchpad`.\n- **Tidak ada adaptive few-shot selection**: Pilih few-shot berdasarkan *similarity ke query* (embedding) + *complexity match*.\n- **Tidak ada prompt template versioning**: Harus terikat ke `prompt_version` agar reproducible di harness.\n\n**Tambahkan**:\n```ts\n// promptComplexity.ts — output yang dibutuhkan orchestrator\ninterface PromptBudget {\n  systemTokens: number\n  contextTokens: number\n  fewShotTokens: number\n  scratchpadTokens: number\n  maxOutputTokens: number\n  promptVersion: string\n}\n\ninterface CodeComplexitySignals {\n  astNodeCount: number\n  cyclomatic: number\n  depDepth: number\n  symbolRefs: number\n  isTestFile: boolean\n  isConfigFile: boolean\n  language: string\n}\n\nfunction computePromptBudget(\n  query: string,\n  contextChunks: Chunk[],\n  signals: CodeComplexitySignals,\n  modelContextWindow: number\n): PromptBudget\n```\n\n---\n\n### 3. `src/chat/fileIntent.ts` — **Intent Classification & File Targeting (Kritis)**\n**Fungsi**: Klasifikasi intent user + prediksi file yang perlu diedit/dibaca.  \n**Yang kurang untuk kualitas chat coding**:\n- **Intent terlalu coarse**: Butuh granularitas coding: `create_file`, `edit_function`, `refactor_class`, `fix_bug`, `add_test`, `explain_code`, `generate_docs`, `migrate_api`, `debug_error`.\n- **Tidak ada *symbol-level* targeting**: Harus prediksi `(file, symbol_or_range)` bukan cuma file. Butuh LSP/TS Server integration untuk `go-to-definition` style targeting.\n- **Tidak ada confidence scoring per file**: Harus output `fileConfidence: Map<string, number>` untuk retrieval ranking.\n- **Tidak ada multi-file intent**: Banyak task coding >1 file (mis. `add_feature` → `service + test + types + index`).\n- **Tidak ada context-aware disambiguation**: Kalau user bilang \"perbaiki bug di auth\", harus resolve ke file yang relevan berdasarkan repo map + git history.\n\n**Tambahkan**:\n```ts\n// fileIntent.ts — output yang dibutuhkan retriever & orchestrator\ninterface CodingIntent {\n  type: 'create' | 'edit' | 'refactor' | 'fix' | 'test' | 'explain' | 'doc' | 'migrate' | 'debug'\n  confidence: number\n  targets: FileTarget[]\n  requiresRepoMap: boolean\n  requiresGitHistory: boolean\n  estimatedFiles: number\n}\n\ninterface FileTarget {\n  path: string\n  symbols?: string[] // function/class/interface names\n  ranges?: Range[] // line ranges\n  confidence: number\n  reason: 'explicit_mention' | 'symbol_match' | 'git_cochange' | 'import_graph' | 'test_pair'\n}\n```\n\n---\n\n### 4. `src/orchestrator/coordinator.ts` — **Orkestrasi End-to-End (Kritis)**\n**Fungsi**: Mengkoordinasikan retrieval → prompt → LLM → post-process → apply.  \n**Yang kurang untuk kualitas chat coding**:\n- **Tidak ada *retry with feedback loop***: Kalau LLM generate patch gagal compile/test → harus auto-retry dengan error message sebagai context (max 2-3 iterasi).\n- **Tidak ada *validation pipeline***: Butuh stage: `syntax_check` → `type_check` → `test_run` → `style_check` sebelum apply.\n- **Tidak ada *partial apply* / *conflict resolution***: Kalau patch conflict dengan current repo state → harus bisa 3-way merge atau minta user.\n- **Tidak ada *streaming UX* untuk coding**: Harus stream: `plan` → `files_to_read` → `diff_preview` → `validation` → `apply`.\n- **Tidak ada *observability* per step**: Harus log latency, token usage, retrieval quality, validation result per turn untuk debugging & harness.\n\n**Tambahkan**:\n```ts\n// coordinator.ts — alur coding quality\ninterface OrchestrationResult {\n  plan: PlanStep[]\n  patches: FilePatch[]\n  validation: ValidationResult\n  metrics: TurnMetrics\n}\n\ninterface ValidationResult {\n  syntaxOk: boolean\n  typeCheckOk: boolean\n  testsPass: boolean\n  styleOk: boolean\n  errors: ValidationError[]\n  retryCount: number\n}\n\ninterface TurnMetrics {\n  retrievalLatencyMs: number\n  promptTokens: number\n  completionTokens: number\n  validationLatencyMs: number\n  totalLatencyMs: number\n  promptVersion: string\n  retrievalStats: { recall: number; precision: number }\n}\n```\n\n---\n\n### Ringkasan: Yang Hilang dari Tree Ini untuk Kualitas Chat Coding\n\n| Layer | File Ada | Yang Harus Ada (Belum Terlihat) |\n|-------|----------|----------------------------------|\n| **Retrieval** | ❌ | `src/rag/retriever.ts` — hybrid search (BM25 + embedding), code-aware chunking (AST-based), re-ranking |\n| **Repo Map** | ❌ | `src/repo/map.ts` — symbol index, import graph, co-change matrix, git history |\n| **LSP Integration** | ❌ | `src/lsp/client.ts` — go-to-def, find-references, hover, diagnostics |\n| **Patch/Edit** | ❌ | `src/edit/patcher.ts` — unified diff apply, 3-way merge, conflict detection |\n| **Validation** | ❌ | `src/validation/pipeline.ts` — tsc/eslint/jest runner, sandboxed execution |\n| **Session/Context** | ❌ | `src/chat/session.ts` — multi-turn context, file edit history, user preferences |\n| **Eval Harness** | `harness.ts` | `src/eval/coding.ts` — coding-specific metrics, golden fixtures, CI gate |\n\n---\n\n### Prioritas Tambah (Jika Mau Mulai Sekarang)\n1. **`src/rag/retriever.ts`** — tanpa retrieval berkualitas, semua downstream gagal.\n2. **`src/edit/patcher.ts`** — tanpa apply yang aman, user tidak percaya.\n3. **`src/validation/pipeline.ts`** — tanpa validasi, patch sering broken.\n4. **`src/repo/map.ts`** — untuk intent & retrieval yang code-aware.\n5. **`src/lsp/client.ts`** — untuk symbol-level targeting & validation.\n\nMau saya buat *skeleton* salah satu file di atas (mis. `retriever.ts` atau `patcher.ts`) sebagai titik mulai?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1506,
+    "durationMs": 86343,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1170,
+    "durationMs": 1195,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Kalau yang kedua berarti minta \"chunk lampiran\", itu biasanya buat:\n\n- Potongan isi file besar (misal PDF, dokumen, atau source code) jadi lebih kecil biar lebih mudah dibaca\n- Ambil bagian spesifik dari file daripada ngebaca file utuh\n- Analisis data atau error dari lampiran yang udah diunggah\n\nMisal, kalo udah punya file tapi yang penting cuma satu bagian-nya, kita bisa potong aja biar jawabannya fokus.\n\nOpsi mana yang kamu mau jalanin? Biar tau kira-kira prosesnya apa.",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 479,
+    "durationMs": 1446,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Dengan hanya membaca halaman 1, total yang terlihat adalah **Rp200.000** (Rp120.000 + Rp80.000).\n\nTotal laporan keseluruhan belum bisa ditentukan karena 9 halaman lainnya belum terbaca. Mau saya baca sisa halamannya untuk menghitung total lengkap?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "baseline",
+    "promptVersion": "8909c77a6ee2",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 864,
+    "durationMs": 6482,
+    "truncated": false
+  }
+]

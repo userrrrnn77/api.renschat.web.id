@@ -39,6 +39,12 @@ export interface IGenerationJob {
   leaseOwner?: string | null;
   leaseUntil?: Date | null;
   heartbeatAt?: Date | null;
+  // Phase 10: retry/backoff, cancel, error class.
+  nextAttemptAt?: Date | null;
+  cancelRequestedAt?: Date | null;
+  cancelledAt?: Date | null;
+  lastErrorCode?: string | null;
+  lastErrorClass?: "permanent" | "transient" | null;
   queuedAt: Date;
   startedAt?: Date;
   finishedAt?: Date;
@@ -91,6 +97,15 @@ const generationJobSchema = new Schema<IGenerationJob>(
     leaseOwner: { type: String, default: null },
     leaseUntil: { type: Date, default: null },
     heartbeatAt: { type: Date, default: null },
+    nextAttemptAt: { type: Date, default: null },
+    cancelRequestedAt: { type: Date, default: null },
+    cancelledAt: { type: Date, default: null },
+    lastErrorCode: { type: String, default: null },
+    lastErrorClass: {
+      type: String,
+      enum: ["permanent", "transient"],
+      default: null,
+    },
     queuedAt: { type: Date, required: true },
     startedAt: { type: Date, default: undefined },
     finishedAt: { type: Date, default: undefined },
@@ -101,6 +116,8 @@ const generationJobSchema = new Schema<IGenerationJob>(
 generationJobSchema.index({ userId: 1, status: 1 });
 generationJobSchema.index({ status: 1, queuedAt: 1 });
 generationJobSchema.index({ status: 1, leaseUntil: 1 });
+generationJobSchema.index({ status: 1, nextAttemptAt: 1 });
+generationJobSchema.index({ cancelRequestedAt: 1 }, { sparse: true });
 
 export const GenerationJobModel: Model<IGenerationJob> =
   (mongoose.models.GenerationJob as Model<IGenerationJob>) ??

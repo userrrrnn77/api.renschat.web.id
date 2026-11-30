@@ -5,6 +5,7 @@ import { z } from "zod";
 import { SessionModel } from "../models/Session.js";
 import { MessageModel } from "../models/Message.js";
 import { FileDocModel } from "../models/FileDoc.js";
+import { ProjectModel } from "../models/Project.js";
 import { ChunkModel } from "../models/Chunk.js";
 import { ToolRunModel } from "../models/ToolRun.js";
 import { TurnQuestionModel } from "../models/TurnQuestion.js";
@@ -26,6 +27,10 @@ const PatchBody = z.object({
   title: z.string().min(1).max(200).trim().optional(),
   pinned: z.boolean().optional(),
   archived: z.boolean().optional(),
+  // Phase 8A — tautkan sesi ke project. `null` = lepas tautan.
+  projectId: z
+    .union([z.string().regex(/^[a-f0-9]{24}$/i), z.null()])
+    .optional(),
 });
 
 const ListQuery = z.object({
@@ -50,6 +55,7 @@ interface SessionLike {
   titleAuto?: boolean;
   pinned: boolean;
   archived: boolean;
+  projectId?: unknown;
   lastMessageAt?: Date | null;
   createdAt: Date;
 }
@@ -60,6 +66,7 @@ function serializeSession(s: SessionLike): {
   titleAuto: boolean;
   pinned: boolean;
   archived: boolean;
+  projectId: string | null;
   lastMessageAt: string | null;
   createdAt: string;
 } {
@@ -69,6 +76,10 @@ function serializeSession(s: SessionLike): {
     titleAuto: s.titleAuto ?? true,
     pinned: s.pinned,
     archived: s.archived,
+    projectId:
+      s.projectId !== undefined && s.projectId !== null
+        ? String(s.projectId)
+        : null,
     lastMessageAt: s.lastMessageAt?.toISOString() ?? null,
     createdAt: s.createdAt.toISOString(),
   };
@@ -216,6 +227,24 @@ export async function patchSession(req: Request, res: Response): Promise<void> {
   }
   if (body.pinned !== undefined) update.pinned = body.pinned;
   if (body.archived !== undefined) update.archived = body.archived;
+  if (body.projectId !== undefined) {
+    // Validasi project milik user & tidak arsip sebelum di-set.
+    if (body.projectId !== null) {
+      const owns = await ProjectModel.findOne({
+        _id: body.projectId,
+        userId: getUserId(res),
+        archived: false,
+      })
+        .select({ _id: 1 })
+        .lean();
+      if (!owns) {
+        throw AppError.badRequest("Project not found or archived");
+      }
+      update.projectId = owns._id;
+    } else {
+      update.projectId = null;
+    }
+  }
 
   if (Object.keys(update).length === 0) {
     throw AppError.badRequest("No fields to update");

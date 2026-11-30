@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { LlmProvider, NormalizedChunk } from "./provider.js";
 import { recordLlmCall } from "../metrics/metrics.js";
 import { currentTrace } from "../metrics/trace.js";
+import { stampTurnVersion } from "../eval/turnVersion.js";
 import type { Usage } from "./nvidiaClient.js";
 
 type Call = {
@@ -88,6 +89,45 @@ export function metered(provider: LlmProvider): LlmProvider {
           });
         } catch {
           // metrics must never break a turn
+        }
+
+        // Phase 1: link this runId to the actual prompt/context/model and
+        // reasoning used. Idempotent ($setOnInsert in recordRunVersion),
+        // fire-and-forget, and never blocks or breaks the stream.
+        const trace = currentTrace();
+        if (trace?.runId) {
+          const systemMsg = input.messages.find((m) => m.role === "system");
+          const prompt = (() => {
+            const content = systemMsg?.content;
+            if (typeof content === "string") return content;
+            if (!Array.isArray(content)) return "";
+            let out = "";
+            for (const part of content) {
+              if (
+                part &&
+                typeof part === "object" &&
+                "type" in part &&
+                (part as { type: string }).type === "text" &&
+                "text" in part &&
+                typeof (part as { text: unknown }).text === "string"
+              ) {
+                out += (part as { text: string }).text;
+              }
+            }
+            return out;
+          })();
+          const reasoning =
+            (input as { reasoning?: string }).reasoning ?? "unknown";
+          const maxTokens = (input as { maxTokens?: number }).maxTokens ?? 0;
+          void stampTurnVersion({
+            runId: trace.runId,
+            prompt,
+            model: input.model,
+            reasoning,
+            maxTokens,
+          }).catch(() => {
+            // version identity is best-effort and must never break a turn
+          });
         }
       }
     },

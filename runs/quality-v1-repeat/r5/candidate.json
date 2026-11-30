@@ -1,0 +1,98 @@
+[
+  {
+    "caseId": "D1",
+    "response": "Tree itu udah lengkap buat modul-modul inti. Yang belum kelihatan tapi biasanya wajib ada buat kualitas chat coding:\n\n1. **Streaming/token handling** – nggak ada file yang keliatan handle streaming response, buffer, atau backpressure. Kalau chat coding butuh real-time token display, butuh layer ini.\n2. **Context window management** – `promptComplexity.ts` ada, tapi nggak kelihatan file untuk truncation strategy, token budgeting, atau sliding window context.\n3. **Tool call parsing/validation** – `fileIntent.ts` cuma deteksi intent. Butuh parser untuk tool call format (XML/JSON), validator schema, error recovery kalau model balik format salah.\n4. **Session/memory persistence** – `coordinator.ts` orchestrate, tapi nggak kelihatan penyimpanan riwayat, checkpoint, atau resumable session.\n5. **Error boundaries & fallback** – retry logic, circuit breaker, graceful degradation kalau LLM timeout atau balik garbage.\n6. **Eval/benchmark harness** – `harness.ts` ada, tapi biasanya butuh dataset golden cases, metrics (pass@k, exact match, semantic similarity), regression detection.\n7. **Config/runtime flags** – feature flags, model params per task, prompt versioning.\n\nMau gw generate skeleton buat yang mana dulu?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "9b9ca16fdfae",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1224,
+    "durationMs": 17038,
+    "truncated": false
+  },
+  {
+    "caseId": "D2",
+    "response": "src/routes/health.ts",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "22d080a57b24",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 1392,
+    "durationMs": 1902,
+    "truncated": false
+  },
+  {
+    "caseId": "D4",
+    "response": "Secara default, `chunk lampiran` adalah perintah untuk mengekstrak atau membagi file lampiran menjadi potongan-potongan kecil (chunks) agar mudah dibaca atau diproses.\n\nBiasanya digunakan saat:\n- File terlalu besar (seperti log, PDF, atau kode besar) dan kamu mau baca bagian-bagiannya.\n- Butuh ambil info spesifik dari dalam file tanpa baca whole-nya.\n\nKalau yang pertama, yaitu **ringkas history**, artinya kamu mau kesimpulan atau rangkuman dari percakapan atau konteks sebelumnya.\n\nJadi, opsi 2 itu fungsinya buat \"mengurai\" lampiran jadi bagian-bagian kecil. Mau nanya lebih detail soal salah satunya gak, bre?",
+    "complexity": "simple",
+    "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "f71e72c22c7f",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 502,
+    "durationMs": 2216,
+    "truncated": false
+  },
+  {
+    "caseId": "D6",
+    "response": "Dari halaman 1 yang terbaca, total pengeluaran yang terlihat adalah **Rp200.000** (Rp120.000 + Rp80.000).\n\nKarena 9 halaman lain belum terbaca, ini **bukan total keseluruhan laporan**—hanya subtotal dari halaman pertama saja.\n\nMau saya baca halaman selanjutnya untuk mendapatkan total lengkapnya?",
+    "complexity": "standard",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "reasoning": "off",
+    "maxTokens": 8192,
+    "provider": "nvidia",
+    "variant": "candidate",
+    "promptVersion": "57ff36043c03",
+    "comparisonHash": "3fa02353a63b",
+    "sampling": [
+      {
+        "temperature": "omitted",
+        "top_p": "omitted",
+        "seed": "omitted"
+      }
+    ],
+    "dryRun": false,
+    "calls": 1,
+    "ttftMs": 909,
+    "durationMs": 2676,
+    "truncated": false
+  }
+]

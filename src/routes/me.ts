@@ -4,6 +4,19 @@ import { Router } from "express";
 import { getEntitlements } from "../controllers/entitlementsController.js";
 import { postClaimDonation } from "../controllers/donationsController.js";
 import {
+  requestExport,
+  getExportStatus,
+  getExportArtifact,
+} from "../controllers/exportController.js";
+import {
+  requestAccountDeletion,
+  getDeletionStatus,
+} from "../controllers/deletionController.js";
+import {
+  exportLimiter,
+  deletionLimiter,
+} from "../middleware/rateLimit.js";
+import {
   getPreferences,
   updatePreferences,
 } from "../controllers/preferencesController.js";
@@ -68,3 +81,10 @@ meRouter.get("/preferences", getPreferences);
 meRouter.put("/preferences", updatePreferences);
 meRouter.get("/usage", getUsage);
 meRouter.get("/usage/cost", getCostUsage);
+
+// Phase 9 — ekspor data & penghapusan akun.
+meRouter.post("/export", exportLimiter, requestExport);
+meRouter.get("/export/:id", getExportStatus);
+meRouter.post("/export/:id/artifact", exportLimiter, getExportArtifact);
+meRouter.post("/delete", deletionLimiter, requestAccountDeletion);
+meRouter.get("/delete/:id", getDeletionStatus);
