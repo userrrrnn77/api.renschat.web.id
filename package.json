@@ -45,7 +45,8 @@
     "eval:phase3:live": "bun --env-file=.env scripts/evalPhase3Live.ts",
     "test:phase3-baseline": "bun test tests/eval/phase3",
     "eval:phase4:offline": "bun test tests/eval/phase4",
-    "test:phase4-baseline": "bun test tests/eval/phase4"
+    "test:phase4-baseline": "bun test tests/eval/phase4",
+    "test:phase14-webscrape": "bun test tests/eval/phase14"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",

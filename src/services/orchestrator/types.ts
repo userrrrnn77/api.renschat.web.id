@@ -3,6 +3,7 @@ import type { Types } from "mongoose";
 import type { Block } from "../blocks/schemas.js";
 import type { GenerationInput } from "../generation/plan.js";
 import type { ChatMessage, Usage } from "../llm/nvidiaClient.js";
+import type { IWebSource } from "../../models/Message.js";
 import type {
   DeepResearchClaim,
   DeepResearchReport,
@@ -34,7 +35,16 @@ export interface OrchestratorHooks {
   } | null>;
   /** Phase 14: explicit deep-research pass. Off unless the turn opts in. */
   deepResearch?: {
-    sources: DeepResearchSource[];
+    /**
+     * Phase 1: caller-provided sources (bypass discovery).
+     * Phase 2: leave empty and use `query` with the configured provider.
+     */
+    sources?: DeepResearchSource[];
+    /**
+     * Phase 2: query to send to the search provider when `sources` is empty.
+     * Defaults to the augmented user text if omitted.
+     */
+    query?: string;
     claims?: DeepResearchClaim[];
   };
 }
@@ -57,6 +67,7 @@ export interface RunTurnInput {
   traceId?: string;
   /** Phase 14: explicit deep-research mode toggle. Default off. */
   deepResearch?: boolean;
+  deepThink?: boolean;
 }
 
 export interface RunTurnResult {
@@ -73,4 +84,6 @@ export interface RunTurnResult {
   };
   /** Phase 14: report produced when deep-research mode is enabled. */
   deepResearch?: DeepResearchReport;
+  /** Phase 3: resolved web citations for the DeepSearch answer. */
+  webSources?: IWebSource[];
 }

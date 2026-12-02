@@ -24,6 +24,12 @@ export interface IMessageSource {
   snippet: string;
 }
 
+export interface IWebSource {
+  id: string;
+  title: string;
+  url: string;
+}
+
 export interface IMessageLlm {
   toolCalls?: IToolCall[];
   toolCallId?: string;
@@ -47,6 +53,9 @@ export interface IMessage {
   status: MessageStatus;
   usage?: ILlmUsage;
   sources?: IMessageSource[];
+  deepResearch?: boolean;
+  deepThink?: boolean;
+  webSources?: IWebSource[];
   truncated?: boolean;
   errorCode?: string;
   tokenEstimate: number;
@@ -116,6 +125,15 @@ const sourceSchema = new Schema<IMessageSource>(
   { _id: false },
 );
 
+const webSourceSchema = new Schema<IWebSource>(
+  {
+    id: { type: String, required: true },
+    title: { type: String, required: true },
+    url: { type: String, required: true },
+  },
+  { _id: false },
+);
+
 const messageSchema = new Schema<IMessage>(
   {
     sessionId: { type: Types.ObjectId, ref: "Session", required: true },
@@ -141,6 +159,9 @@ const messageSchema = new Schema<IMessage>(
     },
     usage: { type: usageSchema, default: undefined },
     sources: { type: [sourceSchema], default: undefined },
+    deepResearch: Boolean,
+    deepThink: Boolean,
+    webSources: { type: [webSourceSchema], default: undefined },
     truncated: Boolean,
     errorCode: String,
     tokenEstimate: { type: Number, default: 0 },

@@ -11,6 +11,8 @@ interface TurnInput {
   text: string;
   attachmentIds: string[];
   generation?: GenerationInput;
+  deepResearch?: boolean;
+  deepThink?: boolean;
 }
 
 export async function admitTurn(
@@ -29,6 +31,8 @@ export async function admitTurn(
         input.text,
         input.attachmentIds,
         input.generation ?? null,
+        ...(input.deepResearch ? [true] : []),
+        ...(input.deepThink ? ["deepThink"] : []),
       ]),
     )
     .digest("hex");

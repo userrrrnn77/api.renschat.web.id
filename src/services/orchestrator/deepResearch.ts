@@ -33,14 +33,29 @@ export interface DeepResearchVerification {
   supported: boolean;
 }
 
+export interface DeepResearchEvidenceMeta {
+  id: string;
+  url: string;
+  finalUrl: string;
+  title: string;
+  limited: boolean;
+}
+
 export interface DeepResearchReport {
   sources: DeepResearchSourceResult[];
   verifications: DeepResearchVerification[];
   partial: boolean;
   aborted: boolean;
+  /** Set when discovery could not run (no provider / no URL, etc). */
+  unavailable?: boolean;
+  /** Human-readable reason for `unavailable` or `partial`. */
+  reason?: string;
+  /** Per-source metadata for downstream citation building (Phase 3+). */
+  evidence?: DeepResearchEvidenceMeta[];
 }
 
 export interface DeepResearchOptions {
+  onRead?: (id: string, state: "running" | "done" | "failed" | "skipped") => void;
   maxParallel?: number;
   perSourceTimeoutMs?: number;
 }
@@ -70,6 +85,7 @@ export async function runParallelSources(
       const next = queue.shift();
       if (!next) return;
       const { source, index } = next;
+      opts.onRead?.(source.id, "running");
       const started = Date.now();
       const budget = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
       try {
@@ -114,6 +130,9 @@ export async function runParallelSources(
           error: err instanceof Error ? err.message : "SOURCE_FAILED",
           elapsedMs: Date.now() - started,
         };
+      } finally {
+        const status = results[index]?.status;
+        opts.onRead?.(source.id, status === "ok" ? "done" : status === "aborted" ? "skipped" : "failed");
       }
     }
   };

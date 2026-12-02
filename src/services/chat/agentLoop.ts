@@ -86,6 +86,8 @@ export interface AgentInput {
   requestedFileNames?: string[];
   terminalIntent?: string;
   fileActionOverride?: FileActionOverride;
+  /** Phase 3: allowlist source ids (w1, w2, …) for inline web citations. */
+  webCitationIds?: ReadonlySet<string>;
 }
 
 export interface AgentResult {
@@ -139,6 +141,45 @@ function finalize(
     out.push({ id: v.id, name: v.name, args: v.args });
   }
   return out;
+}
+
+class CitationMarkerFilter {
+  private buffer = "";
+
+  constructor(private readonly validIds: ReadonlySet<string>) {}
+
+  push(delta: string): string {
+    this.buffer += delta;
+    let out = "";
+    let i = 0;
+    while (i < this.buffer.length) {
+      const idx = this.buffer.indexOf("[", i);
+      if (idx === -1) {
+        out += this.buffer.slice(i);
+        i = this.buffer.length;
+        break;
+      }
+      out += this.buffer.slice(i, idx);
+      const rest = this.buffer.slice(idx);
+      if (/^\[(?:w\d*)?$/.test(rest)) break;
+      const m = /^\[(w\d+)\]/.exec(rest);
+      if (!m) {
+        out += "[";
+        i = idx + 1;
+        continue;
+      }
+      if (this.validIds.has(m[1])) out += m[0];
+      i = idx + m[0].length;
+    }
+    this.buffer = this.buffer.slice(i);
+    return out;
+  }
+
+  flush(): string {
+    const out = this.buffer;
+    this.buffer = "";
+    return out;
+  }
 }
 
 async function executeWithRepair(
@@ -450,6 +491,10 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       emitter.delta(index, cleaned);
     }
 
+    const citationFilter = input.webCitationIds
+      ? new CitationMarkerFilter(input.webCitationIds)
+      : null;
+
     const parser = new FenceParser({
       start: (_index, block) => {
         inText = block.type === "text";
@@ -469,7 +514,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
           return;
         }
 
-        const lines = (pendingLine + delta).split("\n");
+        const filtered = citationFilter ? citationFilter.push(delta) : delta;
+        if (!filtered) return;
+        const lines = (pendingLine + filtered).split("\n");
         pendingLine = lines.pop() ?? "";
 
         for (const line of lines) {
@@ -481,6 +528,17 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         if (block.type !== "text") {
           emitter.end(index, block);
           return;
+        }
+
+        if (citationFilter) {
+          const tail = citationFilter.flush();
+          if (tail) {
+            const lines = (pendingLine + tail).split("\n");
+            pendingLine = lines.pop() ?? "";
+            for (const line of lines) {
+              publishLine(index, `${line}\n`);
+            }
+          }
         }
 
         if (pendingLine) publishLine(index, pendingLine);

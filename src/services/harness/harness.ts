@@ -13,6 +13,7 @@ import {
  * nilai baru aman untuk konsumen yang memfilter by prefix.
  */
 export type HarnessReason =
+  | "user_deep_think"
   | "harness_disabled"
   | "attachment_present"
   | "retrieval_present"
@@ -50,6 +51,7 @@ export interface HarnessDecision {
 }
 
 export interface HarnessInput {
+  deepThink?: boolean;
   text: string;
   attachmentCount: number;
   fileCount: number;
@@ -156,6 +158,9 @@ function highEffort(
 }
 
 export function classifyTurn(input: HarnessInput): HarnessDecision {
+  if (input.deepThink) {
+    return withBudget({ ...highEffort(input), reason: "user_deep_think" });
+  }
   if (!env.HARNESS_ENABLED) {
     return withBudget({
       complexity: "standard",

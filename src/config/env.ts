@@ -110,12 +110,31 @@ const EnvSchema = z
     EMBEDDING_RETRY_BASE_MS: IntStr.positive().max(10_000).default(500),
     EMBEDDING_CONCURRENCY: IntStr.positive().max(16).default(4),
 
-    // Web Scrape (Fase 3)
+    // Web Scrape (Fase 3 + Phase 14 DeepSearch)
     WEB_SCRAPE_ENABLED: BoolStr.default(true),
     WEB_SCRAPE_RENDER_ENABLED: BoolStr.default(false),
     WEB_SCRAPE_TIMEOUT_MS: IntStr.positive().default(15000),
     WEB_SCRAPE_MAX_BYTES: IntStr.positive().default(3 * 1024 * 1024),
     WEB_SCRAPE_HOURLY_LIMIT: IntStr.positive().default(30),
+    // Phase 14 — batas redirect, cache sukses, versi ekstraksi.
+    WEB_SCRAPE_MAX_REDIRECTS: IntStr.positive().max(20).default(5),
+    WEB_SCRAPE_CACHE_ENABLED: BoolStr.default(true),
+    WEB_SCRAPE_CACHE_TTL_SECONDS: IntStr.positive()
+      .max(7 * 24 * 60 * 60)
+      .default(3600),
+    WEB_SCRAPE_EXTRACTION_VERSION: z.string().min(1).default("1"),
+    // Phase 14 Phase 2 — DeepSearch discovery.
+    // Default mati; nyalakan bersama provider yang dikonfigurasi.
+    DEEP_SEARCH_ENABLED: BoolStr.default(false),
+    DEEP_SEARCH_PROVIDER: z
+      .enum(["none", "fixture", "brave"])
+      .default("none"),
+    DEEP_SEARCH_BRAVE_API_KEY: z.string().optional(),
+    DEEP_SEARCH_MAX_QUERIES: IntStr.positive().max(10).default(3),
+    DEEP_SEARCH_MAX_PAGES: IntStr.positive().max(20).default(6),
+    DEEP_SEARCH_PARALLEL_READS: IntStr.positive().max(10).default(2),
+    DEEP_SEARCH_DEADLINE_MS: IntStr.positive().default(60_000),
+    DEEP_SEARCH_PER_PAGE_TIMEOUT_MS: IntStr.positive().default(15_000),
 
     PERSONALITY_ENABLED: BoolStr.default(true),
 
@@ -340,6 +359,17 @@ const EnvSchema = z
         message:
           "SANDBOX_MODE=local-unsafe tidak diizinkan di production (§13.2)",
         path: ["SANDBOX_MODE"],
+      });
+    }
+    if (
+      val.DEEP_SEARCH_PROVIDER === "brave" &&
+      !val.DEEP_SEARCH_BRAVE_API_KEY
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          "DEEP_SEARCH_BRAVE_API_KEY wajib diisi jika DEEP_SEARCH_PROVIDER=brave",
+        path: ["DEEP_SEARCH_BRAVE_API_KEY"],
       });
     }
   });

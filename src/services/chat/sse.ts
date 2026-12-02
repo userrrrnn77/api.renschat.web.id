@@ -6,6 +6,52 @@ export interface SseSender {
   ping: () => void;
 }
 
+export type ResearchLocale = "id" | "en";
+
+export type ResearchStepState =
+  | "pending"
+  | "running"
+  | "done"
+  | "failed"
+  | "skipped";
+
+export type ResearchRunState =
+  | "running"
+  | "done"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export interface ResearchStepProgress {
+  stepId: string;
+  revision: number;
+  index: number;
+  label: string;
+  state: ResearchStepState;
+  parentStepId?: string;
+}
+
+export interface ResearchProgressEvent {
+  type: "research.progress";
+  runId: string;
+  sessionId: string;
+  taskTitle: string;
+  locale: ResearchLocale;
+  revision: number;
+  sequence: number;
+  state: ResearchRunState;
+  currentLabel: string | null;
+  steps: ResearchStepProgress[];
+  timestamp: string;
+}
+
+export function emitResearchProgress(
+  send: (event: string, data: unknown) => void,
+  payload: ResearchProgressEvent,
+): void {
+  send("research.progress", payload);
+}
+
 export function setupSseHeaders(res: Response): void {
   res.status(200);
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");

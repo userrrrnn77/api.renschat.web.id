@@ -11,7 +11,9 @@ export type RunState =
   | "error"
   | "interrupted";
 export interface RunEvent {
-  state: RunState;
+  state?: RunState;
+  type?: "research.progress";
+  payload?: unknown;
   at: Date;
 }
 interface TurnReceipt {
@@ -35,7 +37,7 @@ const schema = new Schema<TurnReceipt>(
     owner: String,
     leaseUntil: Date,
     events: {
-      type: [new Schema({ state: String, at: Date }, { _id: false })],
+      type: [new Schema({ state: String, at: Date, type: { type: String }, payload: Schema.Types.Mixed }, { _id: false })],
       default: undefined,
     },
     userMessageId: { type: Schema.Types.ObjectId, required: true },

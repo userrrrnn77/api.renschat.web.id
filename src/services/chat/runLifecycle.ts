@@ -106,6 +106,13 @@ export async function executeOwned<
   }
 }
 
+export async function appendResearchProgress(key: string, assistantId: string, payload: unknown) {
+  await TurnReceiptModel.updateOne(
+    { _id: key, assistantId, state: { $in: ["running", "stopping"] } },
+    { $push: { events: { type: "research.progress", payload, at: new Date() } } },
+  );
+}
+
 export async function readRun(key: string) {
   let row = await TurnReceiptModel.findById(key).read("primary").lean();
   if (!row?.state) throw AppError.notFound();
@@ -152,9 +159,11 @@ export async function readRun(key: string) {
     state,
     messageId: String(row.assistantId),
     userMessageId: String(row.userMessageId),
+    researchProgress: (row.events ?? []).slice().reverse().find((event) => event.type === "research.progress")?.payload,
     events: (row.events ?? []).map((e, i) => ({
       seq: i + 1,
       state: e.state,
+      ...(e.type ? { type: e.type, payload: e.payload } : {}),
       at: e.at,
     })),
     question: question

@@ -28,6 +28,7 @@ import {
 } from "../services/orchestrator/clarificationStore.js";
 import type { Block } from "@services/blocks/schemas.js";
 import {
+  appendResearchProgress,
   runKey,
   executeOwned,
   requestStop,
@@ -44,6 +45,9 @@ const PostMessageBody = z.object({
   text: z.string().min(1).max(100_000),
   attachmentIds: z.array(z.string()).optional(),
   generation: GenerationInputSchema.optional(),
+  /** Phase 3: aktifkan DeepSearch untuk turn ini. Default off. */
+  deepResearch: z.boolean().optional(),
+  deepThink: z.boolean().optional(),
   /** Phase 4: jika diset, user message ini di-update dan semua pesan
    * setelahnya dihapus sebelum turn baru dijalankan. */
   editOfMessageId: z.string().optional(),
@@ -51,6 +55,9 @@ const PostMessageBody = z.object({
 
 const RegenerateBody = z.object({
   generation: GenerationInputSchema.optional(),
+  /** Phase 3: paksa DeepSearch untuk regenerate ini. */
+  deepResearch: z.boolean().optional(),
+  deepThink: z.boolean().optional(),
 });
 
 const RespondBody = z.object({
@@ -70,6 +77,8 @@ interface StreamTurnParams {
   text: string;
   attachmentIds: string[];
   generation?: z.infer<typeof GenerationInputSchema>;
+  deepResearch?: boolean;
+  deepThink?: boolean;
 }
 
 /**
@@ -87,6 +96,8 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     text,
     attachmentIds,
     generation,
+    deepResearch,
+    deepThink,
   } = params;
 
   const traceId =
@@ -120,6 +131,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     status: FinalStatus,
     usage: RunTurnResult["usage"] | null,
     truncated = false,
+    webSources?: RunTurnResult["webSources"],
   ): void => {
     if (terminalEventSent) return;
     terminalEventSent = true;
@@ -128,6 +140,9 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
       status,
       usage: usage ?? null,
       ...(truncated ? { truncated: true } : {}),
+      ...(webSources !== undefined && webSources.length > 0
+        ? { webSources }
+        : {}),
     });
   };
 
@@ -140,19 +155,34 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
 
     let result: RunTurnResult;
     try {
-      const execute = () =>
-        runTurn({
-          userId,
-          sessionId,
-          messageId: assistantId,
-          userMessageId,
-          text,
-          attachmentIds,
-          ...(generation !== undefined ? { generation } : {}),
-          ...(traceId !== undefined ? { traceId } : {}),
-          sseSend: sse.send,
-          signal: ac.signal,
-        });
+      const receipt = params.runKey;
+      let writes = Promise.resolve();
+      const execute = async () => {
+        try {
+          return await runTurn({
+            userId,
+            sessionId,
+            messageId: assistantId,
+            userMessageId,
+            text,
+            attachmentIds,
+            ...(generation !== undefined ? { generation } : {}),
+            ...(traceId !== undefined ? { traceId } : {}),
+            ...(deepThink ? { deepThink: true } : {}),
+            ...(deepResearch ? { deepResearch: true } : {}),
+            sseSend: (event, data) => {
+              if (event === "research.progress" && receipt) {
+                writes = writes.then(() => appendResearchProgress(receipt, String(assistantId), data))
+                  .catch((err) => logger.warn({ err }, "could not persist research progress"));
+              }
+              sse.send(event, data);
+            },
+            signal: ac.signal,
+          });
+        } finally {
+          await writes;
+        }
+      };
       const owned = params.runKey
         ? await executeOwned(params.runKey, ac, execute)
         : await execute();
@@ -180,7 +210,12 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
       });
     }
 
-    sendEnd(result.status, result.usage ?? null, result.truncated);
+    sendEnd(
+      result.status,
+      result.usage ?? null,
+      result.truncated,
+      result.webSources,
+    );
   } catch (err) {
     logger.error({ err }, "streamTurn error after SSE start");
     if (!clientDisconnected && !ac.signal.aborted) {
@@ -273,6 +308,8 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
         {
           text: body.text,
           attachmentIds,
+          ...(body.deepThink ? { deepThink: true } : {}),
+          ...(body.deepResearch ? { deepResearch: true } : {}),
           ...(body.generation !== undefined
             ? { generation: body.generation }
             : {}),
@@ -360,6 +397,10 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
       text: body.text,
       attachmentIds,
       ...(body.generation !== undefined ? { generation: body.generation } : {}),
+      ...(body.deepThink ? { deepThink: true } : {}),
+      ...(body.deepResearch !== undefined
+        ? { deepResearch: body.deepResearch }
+        : {}),
     });
   };
 
@@ -390,15 +431,27 @@ export async function replayTurn(req: Request, res: Response) {
   const events = run.events
     .filter((event) => event.seq > after)
     .map((event) => {
+      const raw = event as unknown as {
+        seq: number;
+        at: string;
+        state?: string;
+        type?: string;
+        payload?: unknown;
+      };
+
+      const type =
+        raw.type === "research.progress" ? "research.progress" : "run.status";
       const envelope = {
         runId: run.messageId,
         sessionId: String(req.params.id),
-        sequence: event.seq,
-        timestamp: event.at,
-        type: "run.status",
-        payload: { state: event.state },
+        sequence: raw.seq,
+        timestamp: raw.at,
+        type,
+        payload:
+          type === "research.progress" ? raw.payload : { state: raw.state },
       };
-      return `id: ${event.seq}\nevent: run.status\ndata: ${JSON.stringify(envelope)}\n\n`;
+
+      return `id: ${raw.seq}\nevent: ${type}\ndata: ${JSON.stringify(envelope)}\n\n`;
     });
   // Bounded snapshot. The next request supplies Last-Event-ID or ?after=.
   res.setHeader("Cache-Control", "no-store");
@@ -517,6 +570,11 @@ export async function regenerateMessage(
     id.toString(),
   );
 
+  const wasDeepResearch =
+    body.deepResearch === true ||
+    target.deepResearch === true ||
+    (target.webSources?.length ?? 0) > 0;
+
   await streamTurn({
     res,
     userId,
@@ -526,6 +584,8 @@ export async function regenerateMessage(
     text,
     attachmentIds,
     ...(body.generation !== undefined ? { generation: body.generation } : {}),
+    deepThink: body.deepThink ?? target.deepThink ?? false,
+    ...(wasDeepResearch ? { deepResearch: true } : {}),
   });
 }
 
