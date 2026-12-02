@@ -229,7 +229,7 @@ export async function fetchWithSSRF(
             /* noop */
           }
           if (!detach()) return;
-          reject(new Error(`CONTENT_UNAVAILABLE: HTTP ${status}`));
+          reject(status === 429 ? upstreamLimit(res.headers["retry-after"]) : new Error(`CONTENT_UNAVAILABLE: HTTP ${status}`));
           return;
         }
 
@@ -305,14 +305,28 @@ export async function fetchWithSSRF(
 
 // ─── Rate Limit Helper ────────────────────────────────────────────────────
 
-async function checkRateLimit(userId: string): Promise<boolean> {
-  const key = `genui:ratelimit:web_scrape:${userId}`;
+// Reserve one uncached tool read and its expiry in one Redis operation.
+const RESERVE_READ = `
+  local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+  if count >= tonumber(ARGV[1]) then
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl < 0 then
+      redis.call('EXPIRE', KEYS[1], 3600)
+      ttl = 3600
+    end
+    return math.max(1, ttl)
+  end
+  redis.call('INCR', KEYS[1])
+  if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], 3600) end
+  return 0
+`;
+
+async function reserveRead(userId: string): Promise<void> {
+  let retryAfter: number;
   try {
-    const current = await redisClient.incr(key);
-    if (current === 1) {
-      await redisClient.expire(key, 3600); // 1 hour
-    }
-    return current <= env.WEB_SCRAPE_HOURLY_LIMIT;
+    retryAfter = Number(await redisClient.eval(
+      RESERVE_READ, 1, `genui:ratelimit:web_scrape:${userId}`, env.WEB_SCRAPE_HOURLY_LIMIT,
+    ));
   } catch (err) {
     // Phase 6 — REDIS_URL bisa memuat password; jangan log `err` mentah.
     logger.warn(
@@ -322,7 +336,10 @@ async function checkRateLimit(userId: string): Promise<boolean> {
       },
       "Redis rate limit failed, allowing request",
     );
-    return true; // fallback if Redis is down
+    return; // Preserve fail-open behavior when Redis is down.
+  }
+  if (retryAfter > 0) {
+    throw new ScrapeLimitError("RATE_LIMIT", "Kuota scrape RensChat per pengguna tercapai.", retryAfter);
   }
 }
 
@@ -502,6 +519,25 @@ export interface AttemptOutcome {
   effectiveMode: "fast" | "render";
 }
 
+class ScrapeLimitError extends Error {
+  constructor(code: "RATE_LIMIT" | "UPSTREAM_RATE_LIMIT", message: string, retryAfterSeconds?: number) {
+    super(message);
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+  readonly code: "RATE_LIMIT" | "UPSTREAM_RATE_LIMIT";
+  readonly retryAfterSeconds: number | undefined;
+}
+
+function upstreamLimit(header?: string): ScrapeLimitError {
+  let seconds: number | undefined;
+  if (header) {
+    const delay = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+    if (Number.isFinite(delay)) seconds = Math.max(0, Math.ceil(delay));
+  }
+  return new ScrapeLimitError("UPSTREAM_RATE_LIMIT", "Situs tujuan mengembalikan HTTP 429.", seconds);
+}
+
 async function fetchWithRender(
   urlStr: string,
   signal?: AbortSignal,
@@ -535,13 +571,17 @@ async function fetchWithRender(
 
     if (aborted || signal?.aborted) throw new AbortError("ABORTED");
 
-    await page.goto(urlStr, {
+    const response = await page.goto(urlStr, {
       waitUntil: "networkidle",
       timeout: env.WEB_SCRAPE_TIMEOUT_MS,
     });
+    if (!response) throw new Error("CONTENT_UNAVAILABLE: Navigasi tanpa respons");
+    const status = response.status();
+    if (status === 429) throw upstreamLimit(response.headers()["retry-after"]);
+    if (status >= 400) throw new Error(`CONTENT_UNAVAILABLE: HTTP ${status}`);
     const finalUrl = page.url();
     const html = await page.content();
-    return { html, finalUrl, status: 200 };
+    return { html, finalUrl, status };
   } catch (err) {
     if (aborted || signal?.aborted) throw new AbortError("ABORTED");
     throw err;
@@ -586,6 +626,7 @@ export async function resolveContent(
   requestedMode: "fast" | "render",
   signal?: AbortSignal,
   allowPrivate = false,
+  quotaUserId?: string,
 ): Promise<AttemptOutcome> {
   // Blocklist domain/path diperiksa di sini agar jalur discovery
   // (yang tidak lewat `run`) tetap mematuhi kebijakan.
@@ -602,17 +643,23 @@ export async function resolveContent(
   }
 
   // Cache dibedakan per URL + mode efektif + versi ekstraksi.
-  const cached = await readCache(url, requestedMode);
+  let cachedMode = requestedMode;
+  let cached = await readCache(url, cachedMode);
+  if (!cached && requestedMode === "fast" && env.WEB_SCRAPE_RENDER_ENABLED) {
+    cachedMode = "render";
+    cached = await readCache(url, cachedMode);
+  }
   if (cached) {
     return {
       title: cached.title,
       text: cached.text,
       finalUrl: cached.finalUrl,
       limited: false,
-      effectiveMode: requestedMode,
+      effectiveMode: cachedMode,
     };
   }
 
+  if (quotaUserId !== undefined) await reserveRead(quotaUserId);
   let outcome = await attemptFetch(url, requestedMode, signal, allowPrivate);
 
   // JS shell di fast → coba render satu kali bila diizinkan.
@@ -643,7 +690,7 @@ export async function resolveContent(
           outcome = rendered;
         }
       } catch (err) {
-        if (err instanceof AbortError) throw err;
+        if (err instanceof AbortError || err instanceof ScrapeLimitError) throw err;
         logger.warn(
           {
             url,
@@ -684,6 +731,11 @@ export async function resolveContent(
 }
 
 function mapFetchError(err: unknown) {
+  if (err instanceof ScrapeLimitError) {
+    logger.info({ code: err.code, retryAfterSeconds: err.retryAfterSeconds }, "web_scrape rate limited");
+    const hint = err.retryAfterSeconds === undefined ? undefined : { retryAfterSeconds: err.retryAfterSeconds };
+    return errorResult(err.code, err.message, hint, MAX_RESULT_CHARS);
+  }
   const msg = err instanceof Error ? err.message : String(err);
   if (err instanceof AbortError || msg.includes("ABORTED")) {
     return errorResult("ABORTED", "Dibatalkan", undefined, MAX_RESULT_CHARS);
@@ -750,16 +802,6 @@ export function registerWebScrapeTool(): void {
         return errorResult("ABORTED", "Dibatalkan", undefined, MAX_RESULT_CHARS);
       }
 
-      // 1. Rate Limit
-      if (!(await checkRateLimit(userId))) {
-        return errorResult(
-          "RATE_LIMIT",
-          "Batas scrape per jam terlampaui",
-          undefined,
-          MAX_RESULT_CHARS,
-        );
-      }
-
       // 2. URL validity (domain/path blocklist ada di resolveContent)
       try {
         new URL(a.url);
@@ -785,7 +827,7 @@ export function registerWebScrapeTool(): void {
       // 4. Resolve content (cache → fetch → render fallback → cache write)
       let outcome: AttemptOutcome;
       try {
-        outcome = await resolveContent(a.url, a.mode, signal);
+        outcome = await resolveContent(a.url, a.mode, signal, false, userId);
       } catch (err) {
         return mapFetchError(err);
       }
