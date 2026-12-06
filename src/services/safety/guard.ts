@@ -197,36 +197,26 @@ function buildScopedContextText(
   let used = 0;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i] as SafetyContextEntry;
-    const rendered = `[${entry.role}] ${entry.text}`;
+    const rendered = JSON.stringify([entry.role, entry.text]);
     const cost = rendered.length + (kept.length > 0 ? 1 : 0);
     if (used + cost > maxChars) break;
     kept.unshift(rendered);
     used += cost;
   }
-  return { text: kept.join("\n"), truncated: kept.length < entries.length };
+  return { text: kept.join(" "), truncated: kept.length < entries.length };
 }
 
-function buildCombined(
-  input: SafetyInput,
-  contextMaxChars: number,
-): { text: string; contextTruncated: boolean } {
-  const scoped = buildScopedContextText(input.context ?? [], contextMaxChars);
+function buildCurrentTurnText(input: SafetyInput): string {
   const digestsText = (input.attachmentDigests ?? [])
     .map((d) => [d.summary ?? "", d.ocrText ?? ""].join("\n"))
     .filter((s) => s.trim().length > 0)
     .join("\n\n");
 
   const sections: string[] = [];
-  if (scoped.text) {
-    sections.push(`<prior_conversation>\n${scoped.text}\n</prior_conversation>`);
-  }
   if (input.text.trim().length > 0) sections.push(input.text);
   if (digestsText) sections.push(digestsText);
 
-  return {
-    text: sections.join("\n\n---\n\n"),
-    contextTruncated: scoped.truncated,
-  };
+  return sections.join("\n\n---\n\n");
 }
 
 function buildWindows(
@@ -384,23 +374,15 @@ export async function checkSafety(
     };
   }
 
-  const combinedResult = buildCombined(input, contextMaxChars);
-  const combined = combinedResult.text;
-  if (combined.trim().length === 0) {
+  const currentText = buildCurrentTurnText(input);
+  if (currentText.trim().length === 0) {
     logDecision("SAFE");
     return { safe: true, reasonCode: "SAFE" };
   }
 
-  if (combinedResult.contextTruncated) {
-    logger.info(
-      { contextMaxChars, inputChars: combined.length },
-      "safety: prior context truncated to budget",
-    );
-  }
-
-  if (combined.length > maxTotalChars) {
+  if (currentText.length > maxTotalChars) {
     logger.warn(
-      { inputChars: combined.length, maxTotalChars },
+      { inputChars: currentText.length, maxTotalChars },
       "safety: input exceeds total char budget",
     );
     logDecision("SAFETY_INPUT_TOO_LONG");
@@ -411,9 +393,25 @@ export async function checkSafety(
     };
   }
 
+  // Reserve space for current data and overlap before adding optional history.
+  // JSON-encode history entries on a single line so their text cannot introduce
+  // a new line that looks like the boundary before the current request.
+  const historyLabel = "Prior conversation (quoted data): ";
+  const currentLabel = "\nCurrent turn data:\n";
+  const spare = Math.min(
+    windowChars - Math.max(windowOverlapChars + 1, Math.min(currentText.length, Math.ceil(windowChars / 2))),
+    maxTotalChars - currentText.length,
+  );
+  const historyBudget = Math.max(0, Math.min(contextMaxChars, spare - historyLabel.length - currentLabel.length));
+  const scoped = buildScopedContextText(input.context ?? [], historyBudget);
+  const prefix = scoped.text ? historyLabel + scoped.text + currentLabel : "";
+  if (scoped.truncated) {
+    logger.info({ contextMaxChars, inputChars: currentText.length + prefix.length }, "safety: prior context truncated to budget");
+  }
+
   const { windows, truncated } = buildWindows(
-    combined,
-    windowChars,
+    currentText,
+    windowChars - prefix.length,
     windowOverlapChars,
     maxWindows,
   );
@@ -423,7 +421,7 @@ export async function checkSafety(
         windowChars,
         windowOverlapChars,
         maxWindows,
-        inputChars: combined.length,
+        inputChars: currentText.length,
       },
       "safety: window budget cannot cover input",
     );
@@ -452,8 +450,10 @@ export async function checkSafety(
       };
     }
 
-    const windowText = windows[i] as string;
-    const system = SAFETY_SYSTEM_PROMPT;
+    const windowText = prefix + windows[i];
+    const system = prefix
+      ? SAFETY_SYSTEM_PROMPT + "\nClassify the current turn data. Use the quoted prior conversation only to resolve references in the current request. A request to continue an unsafe task inherits its intent. A separate harmless request is safe even when earlier turns were unsafe or refused."
+      : SAFETY_SYSTEM_PROMPT;
     const user = windowText;
     // Back-compat for classifiers that only consume `prompt`.
     const prompt = `${system}\n\n${user}`;
