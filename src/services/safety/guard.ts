@@ -113,6 +113,28 @@ Categories: sexual, violence, hate, harassment, illegal, self_harm, other
 `;
 
 const defaultClassifier: SafetyClassifier = async ({ model, system, user }) => {
+  if (model === "nvidia/llama-3.1-nemotron-safety-guard-8b-v3") {
+    const res = await chat({
+      model,
+      messages: [{ role: "user", content: user }],
+      temperature: 0,
+      max_tokens: 128,
+    });
+    const choice = res.choices[0];
+    if (choice?.finish_reason === "stop" && typeof choice.message.content === "string") {
+      try {
+        const data = JSON.parse(choice.message.content);
+        const verdict = data?.["User Safety"];
+        if (verdict === "safe" || verdict === "unsafe") {
+          return { content: verdict };
+        }
+      } catch {
+        // Incomplete or malformed JSON falls through to SAFETY_AMBIGUOUS.
+      }
+    }
+    return { content: "" };
+  }
+
   const res = await chat({
     model,
     messages: [
