@@ -1,0 +1,327 @@
+{
+  "schema": "evalTurboVec.phase1.v1",
+  "phase": "1",
+  "status": "measured",
+  "generatedAt": "2026-12-06T17:16:37.856Z",
+  "dataKind": "synthetic-fixture",
+  "actualStore": {
+    "used": false,
+    "reason": "Phase 1 lokal hanya memakai fixture sintetis; tidak membuka DB user/test."
+  },
+  "baseline": {
+    "mode": "exact-cosine-oracle",
+    "topK": 6,
+    "warmupRuns": 5,
+    "measuredRuns": 30,
+    "queryCount": 5,
+    "tieBreak": "sim desc, fileId asc, idx asc, chunkId asc",
+    "corpusEligibleRule": "sessionId wajib sama; fileId opsional harus sama; hanya chunk eligible yang dihitung."
+  },
+  "fixture": {
+    "dimension": 8,
+    "sessions": [
+      "s1",
+      "s2"
+    ],
+    "filesPerSession": [
+      "f1",
+      "f2",
+      "f3"
+    ],
+    "totalChunks": 26,
+    "description": "Dua sesi dengan struktur file dan embedding identik; f1 hanya 3 chunk sehingga top-6 < 6."
+  },
+  "metrics": {
+    "queryCount": 5,
+    "hitAt6": {
+      "value": 1,
+      "numerator": 5,
+      "denominator": 5
+    },
+    "meanRecallAt6": 0.7666666666666666,
+    "meanOracleOverlapAt6": 1,
+    "p50LatencyMs": 0.008372000000001378,
+    "p95LatencyMs": 0.018943000000000154,
+    "queriesWithFewerThanTopK": 2
+  },
+  "validation": {
+    "deterministic": true,
+    "identicalNeighborsAcrossSessions": true,
+    "noOutOfScopeIds": true,
+    "outOfScopeIds": [],
+    "fewerThanTopKObserved": true
+  },
+  "queries": [
+    {
+      "queryId": "q-s1-f1",
+      "scope": {
+        "sessionId": "s1",
+        "fileId": "f1"
+      },
+      "queryVector": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "relevantLabels": [
+        "s1/f1/c0",
+        "s1/f1/c1"
+      ],
+      "eligibleCount": 3,
+      "returnedCount": 3,
+      "baselineTopChunkIds": [
+        "s1/f1/c0",
+        "s1/f1/c1",
+        "s1/f1/c2"
+      ],
+      "oracleTopChunkIds": [
+        "s1/f1/c0",
+        "s1/f1/c1",
+        "s1/f1/c2"
+      ],
+      "neighborSignature": "f1:0|f1:1|f1:2",
+      "metrics": {
+        "hitAt6": true,
+        "recallAt6": 1,
+        "oracleOverlapAt6": 1,
+        "relevantRetrieved": [
+          "s1/f1/c0",
+          "s1/f1/c1"
+        ],
+        "outOfScopeIds": []
+      },
+      "latency": {
+        "warmupRuns": 5,
+        "measuredRuns": 30,
+        "p50Ms": 0.012640999999995017,
+        "p95Ms": 0.05836399999999742
+      }
+    },
+    {
+      "queryId": "q-s2-f1",
+      "scope": {
+        "sessionId": "s2",
+        "fileId": "f1"
+      },
+      "queryVector": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "relevantLabels": [
+        "s2/f1/c0",
+        "s2/f1/c1"
+      ],
+      "eligibleCount": 3,
+      "returnedCount": 3,
+      "baselineTopChunkIds": [
+        "s2/f1/c0",
+        "s2/f1/c1",
+        "s2/f1/c2"
+      ],
+      "oracleTopChunkIds": [
+        "s2/f1/c0",
+        "s2/f1/c1",
+        "s2/f1/c2"
+      ],
+      "neighborSignature": "f1:0|f1:1|f1:2",
+      "metrics": {
+        "hitAt6": true,
+        "recallAt6": 1,
+        "oracleOverlapAt6": 1,
+        "relevantRetrieved": [
+          "s2/f1/c0",
+          "s2/f1/c1"
+        ],
+        "outOfScopeIds": []
+      },
+      "latency": {
+        "warmupRuns": 5,
+        "measuredRuns": 30,
+        "p50Ms": 0.002777999999999281,
+        "p95Ms": 0.009748000000001866
+      }
+    },
+    {
+      "queryId": "q-s1-all-qb",
+      "scope": {
+        "sessionId": "s1"
+      },
+      "queryVector": [
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "relevantLabels": [
+        "s1/f1/c2",
+        "s1/f2/c3",
+        "s1/f2/c7"
+      ],
+      "eligibleCount": 13,
+      "returnedCount": 6,
+      "baselineTopChunkIds": [
+        "s1/f1/c2",
+        "s1/f2/c0",
+        "s1/f2/c3",
+        "s1/f3/c0",
+        "s1/f1/c1",
+        "s1/f2/c1"
+      ],
+      "oracleTopChunkIds": [
+        "s1/f1/c2",
+        "s1/f2/c0",
+        "s1/f2/c3",
+        "s1/f3/c0",
+        "s1/f1/c1",
+        "s1/f2/c1"
+      ],
+      "neighborSignature": "f1:2|f2:0|f2:3|f3:0|f1:1|f2:1",
+      "metrics": {
+        "hitAt6": true,
+        "recallAt6": 0.6666666666666666,
+        "oracleOverlapAt6": 1,
+        "relevantRetrieved": [
+          "s1/f1/c2",
+          "s1/f2/c3"
+        ],
+        "outOfScopeIds": []
+      },
+      "latency": {
+        "warmupRuns": 5,
+        "measuredRuns": 30,
+        "p50Ms": 0.009253999999998541,
+        "p95Ms": 0.027545999999993853
+      }
+    },
+    {
+      "queryId": "q-s2-all-qb",
+      "scope": {
+        "sessionId": "s2"
+      },
+      "queryVector": [
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "relevantLabels": [
+        "s2/f1/c2",
+        "s2/f2/c3",
+        "s2/f2/c7"
+      ],
+      "eligibleCount": 13,
+      "returnedCount": 6,
+      "baselineTopChunkIds": [
+        "s2/f1/c2",
+        "s2/f2/c0",
+        "s2/f2/c3",
+        "s2/f3/c0",
+        "s2/f1/c1",
+        "s2/f2/c1"
+      ],
+      "oracleTopChunkIds": [
+        "s2/f1/c2",
+        "s2/f2/c0",
+        "s2/f2/c3",
+        "s2/f3/c0",
+        "s2/f1/c1",
+        "s2/f2/c1"
+      ],
+      "neighborSignature": "f1:2|f2:0|f2:3|f3:0|f1:1|f2:1",
+      "metrics": {
+        "hitAt6": true,
+        "recallAt6": 0.6666666666666666,
+        "oracleOverlapAt6": 1,
+        "relevantRetrieved": [
+          "s2/f1/c2",
+          "s2/f2/c3"
+        ],
+        "outOfScopeIds": []
+      },
+      "latency": {
+        "warmupRuns": 5,
+        "measuredRuns": 30,
+        "p50Ms": 0.008828000000001168,
+        "p95Ms": 0.016938000000003228
+      }
+    },
+    {
+      "queryId": "q-s1-f2-qc",
+      "scope": {
+        "sessionId": "s1",
+        "fileId": "f2"
+      },
+      "queryVector": [
+        0.6,
+        0.8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "relevantLabels": [
+        "s1/f2/c0",
+        "s1/f2/c7"
+      ],
+      "eligibleCount": 8,
+      "returnedCount": 6,
+      "baselineTopChunkIds": [
+        "s1/f2/c0",
+        "s1/f2/c1",
+        "s1/f2/c3",
+        "s1/f2/c4",
+        "s1/f2/c6",
+        "s1/f2/c2"
+      ],
+      "oracleTopChunkIds": [
+        "s1/f2/c0",
+        "s1/f2/c1",
+        "s1/f2/c3",
+        "s1/f2/c4",
+        "s1/f2/c6",
+        "s1/f2/c2"
+      ],
+      "neighborSignature": "f2:0|f2:1|f2:3|f2:4|f2:6|f2:2",
+      "metrics": {
+        "hitAt6": true,
+        "recallAt6": 0.5,
+        "oracleOverlapAt6": 1,
+        "relevantRetrieved": [
+          "s1/f2/c0"
+        ],
+        "outOfScopeIds": []
+      },
+      "latency": {
+        "warmupRuns": 5,
+        "measuredRuns": 30,
+        "p50Ms": 0.004505000000001758,
+        "p95Ms": 0.006358000000005859
+      }
+    }
+  ],
+  "phase4Comparison": {
+    "comparable": true,
+    "note": "Phase 6C memakai vektor basis dan sim > 0.5 untuk hit; angka Phase 1 ini adalah oracle exact-cosine berlabel, bukan ground truth kualitas."
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "schema": "syncTurboVec.checkpoint.v1",
+  "sessionCursor": "6b158195e69dd33573ff35a1",
+  "sessionProcessed": 95,
+  "filesSeen": 24,
+  "applied": 0,
+  "skipped": 0,
+  "notReady": 0,
+  "dropped": 0,
+  "errors": 0,
+  "updatedAt": "2026-12-06T16:46:15.662Z"
+}

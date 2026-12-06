@@ -1,0 +1,58 @@
+{
+  "schema": "evalTurboVec.phase4.v1",
+  "phase": "4",
+  "mode": "db",
+  "generatedAt": "2026-12-06T17:19:49.793Z",
+  "dataKind": "actual-db",
+  "sessionId": "6aff1241cf139206e8f1a0da",
+  "fileId": null,
+  "embeddingModel": "nvidia/nemotron-3-embed-1b",
+  "dimension": 2048,
+  "k": 6,
+  "runs": 20,
+  "eligibleChunks": 8,
+  "queryChunkId": "6aff124acf139206e8f1a0de",
+  "oracleTop": [
+    {
+      "chunkId": "6aff124acf139206e8f1a0de",
+      "sim": 1
+    },
+    {
+      "chunkId": "6aff1252cf139206e8f1a0e0",
+      "sim": 0.5590589925740359
+    },
+    {
+      "chunkId": "6aff125ecf139206e8f1a0e2",
+      "sim": 0.44375088092801757
+    },
+    {
+      "chunkId": "6aff125ecf139206e8f1a0e3",
+      "sim": 0.4165888931875044
+    },
+    {
+      "chunkId": "6aff1263cf139206e8f1a0e5",
+      "sim": 0.3112313381732082
+    },
+    {
+      "chunkId": "6aff126dcf139206e8f1a0e7",
+      "sim": 0.3110314213386544
+    }
+  ],
+  "metrics": {
+    "overlapAtK": 1,
+    "recallVsOracle": 1,
+    "p50PrimaryMs": 0.005026000000725617,
+    "p95PrimaryMs": 0.04065499999978783,
+    "p50TurboMs": 329.30193499999996,
+    "p95TurboMs": 439.6879520000002,
+    "turboErrors": 0,
+    "turboTimeouts": 0,
+    "turboUnsupportedFilters": 0,
+    "rerankCostMsAvg": 292.65,
+    "rerankCountAvg": 6,
+    "rssBytes": 149037056,
+    "diskBytes": 6111956
+  },
+  "shadowStats": null,
+  "note": "Primary here is an exact-cosine oracle over the same snapshot as MongoVectorStore (equal for corpora below RAG_VECTOR_SCAN_LIMIT). TurboVec is queried via turboVecLookup with the same filter, no additional embedding call. Overlap and recall are reported separately."
+}

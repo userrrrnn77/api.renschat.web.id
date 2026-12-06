@@ -1,0 +1,6 @@
+# Phase 2 — TurboVec local index service (Python, terpisah dari package.json).
+# Install di venv khusus:
+#   python3 -m venv services/turbovec/.venv
+#   services/turbovec/.venv/bin/pip install -r services/turbovec/requirements.txt
+turbovec==1.1.2
+numpy>=1.24,<3
