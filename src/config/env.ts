@@ -204,6 +204,23 @@ export const EnvSchema = z
     BROWSER_USE_API_KEY: z.string().min(1).optional(),
     BROWSER_USE_OPENAI_API_KEY: z.string().min(1).optional(),
     BROWSER_USE_OPENAI_BASE_URL: z.string().url().optional(),
+    // Defense-in-depth: refuse navigation to raw-IP literals (DNS
+    // rebinding guard). Default true; only set false for local fixtures
+    // served on 127.0.0.1 (see scripts/browserUseSmoke.ts, which passes
+    // blockIpAddresses:false to the runner directly).
+    BROWSER_USE_BLOCK_IP_ADDRESSES: BoolStr.default(true),
+
+    // Phase 18A — Skyvern workflow (satu workflow bulanan dari portal
+    // publik). Default off. API key & workflow_id wajib saat enabled.
+    SKYVERN_ENABLED: BoolStr.default(false),
+    SKYVERN_BASE_URL: z.string().url().default("https://api.skyvern.com"),
+    SKYVERN_API_KEY: z.string().min(1).optional(),
+    SKYVERN_WORKFLOW_ID: z.string().min(1).optional(),
+    SKYVERN_POLL_INTERVAL_MS: IntStr.positive().default(5_000),
+    SKYVERN_MAX_POLL_ATTEMPTS: IntStr.positive().default(60),
+    SKYVERN_REQUEST_TIMEOUT_MS: IntStr.positive().default(30_000),
+    SKYVERN_JOB_TIMEOUT_MS: IntStr.positive().default(600_000),
+    SKYVERN_MAX_CONCURRENCY: IntStr.positive().max(4).default(1),
     // Phase 8 — Crawl4AI (self-host HTTP, Chromium terpisah). Provider
     // opt-in: harus ada di WEB_READ_PROVIDERS dan
     // WEB_READ_ALLOW_DELEGATED_POLICY=true. Token wajib untuk 0.9.x
@@ -611,6 +628,24 @@ export const EnvSchema = z
         });
       }
       void OPENAI_PREFIX;
+    }
+    if (val.SKYVERN_ENABLED) {
+      if (!val.SKYVERN_API_KEY) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "SKYVERN_API_KEY wajib diisi jika SKYVERN_ENABLED=true (kunci dari Skyvern Cloud atau kredensial self-host)",
+          path: ["SKYVERN_API_KEY"],
+        });
+      }
+      if (!val.SKYVERN_WORKFLOW_ID) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "SKYVERN_WORKFLOW_ID wajib diisi jika SKYVERN_ENABLED=true (id workflow permanen, prefix `wpid_`)",
+          path: ["SKYVERN_WORKFLOW_ID"],
+        });
+      }
     }
     if (val.BROWSER_USE_ENABLED) {
       if (!val.BROWSER_USE_ALLOWED_DOMAINS.trim()) {

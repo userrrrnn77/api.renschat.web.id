@@ -7,12 +7,16 @@ import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam } from "../utils/params.js";
 import { browserUseRouter } from "./browserUse.js";
+import { skyvernRouter } from "./skyvern.js";
 
 export const jobsRouter = Router();
 
 // Phase 17 — browser-use research jobs. Mounted before the generic /:id
 // route so `/browser-use/...` is not captured by it.
 jobsRouter.use("/browser-use", browserUseRouter);
+
+// Phase 18A — Skyvern workflow jobs. Same mounting rule.
+jobsRouter.use("/skyvern", skyvernRouter);
 
 /**
  * GET /api/jobs/:id (§7.5). Auth + kepemilikan. Bentuk response mengikuti

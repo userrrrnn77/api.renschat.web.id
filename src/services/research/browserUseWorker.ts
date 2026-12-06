@@ -84,6 +84,9 @@ async function runClaim(
         ...(env.BROWSER_USE_OPENAI_BASE_URL
           ? { openAiBaseUrl: env.BROWSER_USE_OPENAI_BASE_URL }
           : {}),
+        blockIpAddresses: env.BROWSER_USE_BLOCK_IP_ADDRESSES,
+        onProgress: (message) =>
+          logger.debug({ jobId: claim.id }, `browser-use: ${message}`),
       },
       ac.signal,
     );
@@ -148,9 +151,11 @@ async function runClaim(
 export async function runBrowserUseJobOnce(
   workerId = `bu-${process.pid}`,
 ): Promise<boolean> {
-  const availability = checkBrowserUseAvailability(env);
-  if (!availability.available) return false;
-
+  // Availability (BROWSER_USE_ENABLED, model, key) is enforced by the
+  // production loop (`tick`) and by the HTTP route before a job is
+  // created. Keeping it out of this function lets unit tests inject a
+  // repo/runner without rebuilding the whole Env object; the claim itself
+  // is the only I/O here.
   const claim = await repo.claimNext(workerId, LEASE_MS);
   if (!claim) return false;
   await runClaim(claim);

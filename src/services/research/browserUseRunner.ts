@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 export interface BrowserUseRunnerInput {
   jobId: string;
@@ -18,6 +18,18 @@ export interface BrowserUseRunnerInput {
   apiKey?: string;
   openAiApiKey?: string;
   openAiBaseUrl?: string;
+  /**
+   * Pass `false` for local fixtures served on a literal IP (127.0.0.1).
+   * Production default is `true` (see env.BROWSER_USE_BLOCK_IP_ADDRESSES).
+   */
+  blockIpAddresses?: boolean;
+  /**
+   * Optional live progress sink. Receives spawn/exit events, child stderr
+   * (browser-use logs), and periodic heartbeats (elapsed + byte counts).
+   * Without this, a silent child (e.g. Chromium download) is invisible.
+   * Never includes secrets; messages are the child's own stderr text.
+   */
+  onProgress?: (message: string) => void;
 }
 
 export type BrowserUseRunnerStatus = "ok" | "timeout" | "cancelled" | "error";
@@ -43,6 +55,64 @@ const SCRIPT = new URL(
   "../../../scripts/browser_use_runner.py",
   import.meta.url,
 );
+
+/**
+ * Env whitelist for the Python child. Do NOT spread `...process.env`:
+ * browser-use 1.0 removed `BROWSER_USE_ALLOWED_DOMAINS` and throws if the
+ * variable is present, and leaking other Bun-side config is a footgun.
+ * Runtime vars we own are namespaced `RENSCHAT_BU_*` to avoid future
+ * clashes with the library.
+ */
+function buildChildEnv(
+  input: BrowserUseRunnerInput,
+  profileDir: string,
+): NodeJS.ProcessEnv {
+  const passthrough = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    // LLM provider keys the browser-use LLM wrappers auto-read from env.
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "GROQ_API_KEY",
+  ] as const;
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of passthrough) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  // browser-use native (needed by ChatBrowserUse).
+  if (input.apiKey) env.BROWSER_USE_API_KEY = input.apiKey;
+  // Our own namespaced keys for ChatOpenAI overrides.
+  if (input.openAiApiKey) env.BROWSER_USE_OPENAI_API_KEY = input.openAiApiKey;
+  if (input.openAiBaseUrl)
+    env.BROWSER_USE_OPENAI_BASE_URL = input.openAiBaseUrl;
+  // Runtime config read by scripts/browser_use_runner.py.
+  env.RENSCHAT_BU_MODEL = input.model;
+  env.RENSCHAT_BU_INDEX_URL = input.indexUrl;
+  env.RENSCHAT_BU_TASK = input.task;
+  env.RENSCHAT_BU_ALLOWED_DOMAINS = input.allowedDomains.join(",");
+  env.RENSCHAT_BU_MAX_STEPS = String(input.maxSteps);
+  env.RENSCHAT_BU_TIMEOUT_SECONDS = String(Math.ceil(input.timeoutMs / 1000));
+  env.RENSCHAT_BU_TOKEN_BUDGET = String(input.tokenBudget);
+  env.RENSCHAT_BU_HEADLESS = input.headless ? "1" : "0";
+  env.RENSCHAT_BU_PROFILE_DIR = profileDir;
+  env.RENSCHAT_BU_BLOCK_IP_ADDRESSES =
+    input.blockIpAddresses === false ? "0" : "1";
+  return env;
+}
 
 function parseChildPayload(stdout: string): BrowserUseRunnerResult | null {
   for (const line of stdout.split(/\r?\n/)) {
@@ -89,40 +159,67 @@ export function createPythonBrowserUseRunner(): BrowserUseRunner {
   return {
     async run(input, signal) {
       const profileDir = await mkdtemp(join(tmpdir(), "bu-profile-"));
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        BROWSER_USE_INDEX_URL: input.indexUrl,
-        BROWSER_USE_TASK: input.task,
-        BROWSER_USE_ALLOWED_DOMAINS: input.allowedDomains.join(","),
-        BROWSER_USE_MAX_STEPS: String(input.maxSteps),
-        BROWSER_USE_TIMEOUT_SECONDS: String(Math.ceil(input.timeoutMs / 1000)),
-        BROWSER_USE_TOKEN_BUDGET: String(input.tokenBudget),
-        BROWSER_USE_HEADLESS: input.headless ? "1" : "0",
-        BROWSER_USE_PROFILE_DIR: profileDir,
-        BROWSER_USE_MODEL: input.model,
-        ...(input.apiKey ? { BROWSER_USE_API_KEY: input.apiKey } : {}),
-        ...(input.openAiApiKey
-          ? { BROWSER_USE_OPENAI_API_KEY: input.openAiApiKey }
-          : {}),
-        ...(input.openAiBaseUrl
-          ? { BROWSER_USE_OPENAI_BASE_URL: input.openAiBaseUrl }
-          : {}),
-      };
+      const env = buildChildEnv(input, profileDir);
 
-      const child = spawn(input.python, [SCRIPT.pathname], {
+      // `input.python` may be a relative path (e.g. `./.venv-bu/bin/python`
+      // from `.env`). The child cwd below is the ephemeral profile dir,
+      // so we must resolve the interpreter against the *current* backend
+      // cwd first. Spawning with a relative path and a different cwd
+      // produced `code=null signal=null stderr=(empty)` (ENOENT on spawn).
+      const pythonCmd = isAbsolute(input.python)
+        ? input.python
+        : resolve(process.cwd(), input.python);
+      const scriptPath = SCRIPT.pathname;
+
+      const onProgress = input.onProgress ?? (() => {});
+      const startedAt = Date.now();
+
+      const child = spawn(pythonCmd, [scriptPath], {
         env,
+        // browser-use auto-invokes python-dotenv at import time, which
+        // searches for `.env` starting from cwd and re-injects values
+        // (including vars browser-use 1.0 removed with a hard error,
+        // like BROWSER_USE_ALLOWED_DOMAINS). Running the child from the
+        // ephemeral profile dir hides `backend/.env` from it.
+        cwd: profileDir,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
 
+      onProgress(
+        `spawn: ${pythonCmd} (pid=${child.pid ?? "?"}, cwd=${profileDir})`,
+      );
+
       let stdout = "";
       let stderr = "";
       child.stdout?.on("data", (b: Buffer) => {
-        stdout += b.toString("utf8");
+        const text = b.toString("utf8");
+        stdout += text;
+        for (const line of text.split(/\r?\n/)) {
+          const t = line.trim();
+          if (t && !t.includes(MARKER)) onProgress(`[stdout] ${t}`);
+        }
       });
       child.stderr?.on("data", (b: Buffer) => {
-        stderr += b.toString("utf8");
+        const text = b.toString("utf8");
+        stderr += text;
+        for (const line of text.split(/\r?\n/)) {
+          const t = line.trim();
+          if (t) onProgress(`[stderr] ${t}`);
+        }
       });
+
+      // Heartbeat every 10s. A child that appears stuck (no output) still
+      // tells us elapsed time and how many bytes have accumulated — enough
+      // to distinguish "Chromium is downloading silently" (bytes on
+      // stderr periodically) from "process really stuck" (0 bytes).
+      const heartbeatTimer = setInterval(() => {
+        const seconds = Math.round((Date.now() - startedAt) / 1000);
+        onProgress(
+          `[heartbeat] ${seconds}s stdoutBytes=${stdout.length} stderrBytes=${stderr.length}`,
+        );
+      }, 10_000);
+      heartbeatTimer.unref?.();
 
       const killTree = (): void => {
         try {
@@ -146,16 +243,26 @@ export function createPythonBrowserUseRunner(): BrowserUseRunner {
       const onAbort = (): void => killTree();
       signal.addEventListener("abort", onAbort, { once: true });
 
+      let spawnError: Error | null = null;
       const exit = await new Promise<{
         code: number | null;
         signal: string | null;
       }>((resolve) => {
         child.on("exit", (code, sig) => resolve({ code, signal: sig }));
-        child.on("error", () => resolve({ code: null, signal: null }));
+        child.on("error", (err) => {
+          spawnError = err;
+          resolve({ code: null, signal: null });
+        });
       });
 
+      clearInterval(heartbeatTimer);
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
+      onProgress(
+        `exit: code=${exit.code ?? "null"} signal=${exit.signal ?? "null"} ` +
+          `elapsed=${Math.round((Date.now() - startedAt) / 1000)}s ` +
+          `stdoutBytes=${stdout.length} stderrBytes=${stderr.length}`,
+      );
       await rm(profileDir, { recursive: true, force: true }).catch(() => {});
 
       const parsed = parseChildPayload(stdout);
@@ -173,13 +280,27 @@ export function createPythonBrowserUseRunner(): BrowserUseRunner {
           errorCode: "BROWSER_USE_TIMEOUT",
         };
       }
+      if (spawnError) {
+        const e = spawnError as Error;
+        return {
+          status: "error",
+          passages: [],
+          errorCode: "BROWSER_USE_SPAWN_FAILED",
+          errorMessage:
+            `spawn ${pythonCmd} failed: ` +
+            `${e.message.slice(0, 400)}` +
+            ` (cwd=${profileDir})`,
+        };
+      }
       return {
         status: "error",
         passages: [],
         errorCode: "BROWSER_USE_CHILD_FAILED",
         errorMessage:
           `exit=${exit.code ?? "null"} signal=${exit.signal ?? "null"} ` +
-          stderr.slice(0, 400),
+          (stderr.length > 0
+            ? `stderr=${stderr.slice(0, 800)}`
+            : "stderr=(empty)"),
       };
     },
   };

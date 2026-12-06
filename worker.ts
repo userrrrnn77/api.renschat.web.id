@@ -9,6 +9,10 @@ import {
   startBrowserUseWorkerLoop,
   stopBrowserUseWorkerLoop,
 } from "./src/services/research/browserUseWorker.js";
+import {
+  startSkyvernWorkerLoop,
+  stopSkyvernWorkerLoop,
+} from "./src/services/research/skyvernWorker.js";
 
 async function bootstrap(): Promise<void> {
   if (!env.WORKER_ENABLED) {
@@ -21,6 +25,7 @@ async function bootstrap(): Promise<void> {
   await connectToDatabase();
   await startWorker();
   startBrowserUseWorkerLoop();
+  startSkyvernWorkerLoop();
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -33,6 +38,12 @@ async function bootstrap(): Promise<void> {
       process.exit(1);
     }, 30_000);
     forceTimer.unref?.();
+
+    try {
+      await stopSkyvernWorkerLoop();
+    } catch (err) {
+      logger.error({ err }, "stopSkyvernWorkerLoop failed");
+    }
 
     try {
       await stopBrowserUseWorkerLoop();
