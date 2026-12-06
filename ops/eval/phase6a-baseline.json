@@ -1,0 +1,233 @@
+{
+  "phase": "6A",
+  "status": "pending",
+  "generatedAt": "2026-12-05T17:30:34.115Z",
+  "corpusSize": 7,
+  "note": "Baseline not captured. Wire TODO_RETRIEVAL_MODULE and TODO_TOOL_SELECTION in this script before running for phase 6B.",
+  "results": [
+    {
+      "id": "mand-dup-file",
+      "label": "Dua proyek punya file bernama sama",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    },
+    {
+      "id": "mand-older-than-scan",
+      "label": "Sumber relevan lebih tua dari scan limit",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    },
+    {
+      "id": "mand-embedding-down",
+      "label": "Embedding down",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    },
+    {
+      "id": "mand-stale-memory",
+      "label": "Memori usang dikoreksi",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    },
+    {
+      "id": "mand-followup-env-table",
+      "label": "Pertanyaan lanjutan soal tabel biaya lingkungan",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    },
+    {
+      "id": "mand-plain-chat",
+      "label": "Chat biasa tanpa tool",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    },
+    {
+      "id": "mand-compute-tool",
+      "label": "Permintaan hitung dengan tool",
+      "route": "pending",
+      "allowedTools": "pending",
+      "hitAtK": {
+        "k": 3,
+        "value": null,
+        "label": "pending"
+      },
+      "p95RetrievalMs": {
+        "value": null,
+        "label": "pending"
+      },
+      "inputTokens": {
+        "actual": null,
+        "estimated": null,
+        "label": "pending"
+      },
+      "toolCalls": {
+        "count": null,
+        "label": "pending"
+      },
+      "scopeLeak": {
+        "leaked": null,
+        "label": "pending"
+      },
+      "cacheStatus": "unknown",
+      "model": null,
+      "params": {},
+      "runs": 0
+    }
+  ]
+}

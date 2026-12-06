@@ -5,6 +5,10 @@ import { logger } from "./src/config/logger.js";
 import { connectToDatabase } from "./src/db/connect.js";
 import { closePdfEngine } from "./src/services/pdf/engine.js";
 import { startWorker, stopWorker } from "./src/services/worker/index.js";
+import {
+  startBrowserUseWorkerLoop,
+  stopBrowserUseWorkerLoop,
+} from "./src/services/research/browserUseWorker.js";
 
 async function bootstrap(): Promise<void> {
   if (!env.WORKER_ENABLED) {
@@ -16,6 +20,7 @@ async function bootstrap(): Promise<void> {
 
   await connectToDatabase();
   await startWorker();
+  startBrowserUseWorkerLoop();
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -28,6 +33,12 @@ async function bootstrap(): Promise<void> {
       process.exit(1);
     }, 30_000);
     forceTimer.unref?.();
+
+    try {
+      await stopBrowserUseWorkerLoop();
+    } catch (err) {
+      logger.error({ err }, "stopBrowserUseWorkerLoop failed");
+    }
 
     try {
       await stopWorker();

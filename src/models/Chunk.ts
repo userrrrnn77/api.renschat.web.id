@@ -4,7 +4,10 @@ import mongoose, { Schema, Types, type Model } from "mongoose";
 
 export interface IChunk {
   fileId: Types.ObjectId;
-  sessionId: Types.ObjectId;
+  /** Sesi untuk chunk sesi. Null/undefined untuk chunk proyek. */
+  sessionId?: Types.ObjectId;
+  /** Proyek untuk chunk proyek. Null/undefined untuk chunk sesi. */
+  projectId?: Types.ObjectId;
   idx: number;
   text: string;
   /** Vector embedding (float32 diserialisasi sebagai number[]). */
@@ -20,7 +23,8 @@ export interface IChunk {
 const chunkSchema = new Schema<IChunk>(
   {
     fileId: { type: Types.ObjectId, ref: "FileDoc", required: true },
-    sessionId: { type: Types.ObjectId, ref: "Session", required: true },
+    sessionId: { type: Types.ObjectId, ref: "Session", required: false },
+    projectId: { type: Types.ObjectId, ref: "Project", default: null },
     idx: { type: Number, required: true },
     text: { type: String, required: true },
     embedding: { type: [Number], default: undefined },
@@ -30,7 +34,22 @@ const chunkSchema = new Schema<IChunk>(
   { timestamps: true },
 );
 
-chunkSchema.index({ fileId: 1, idx: 1 });
+chunkSchema.pre("validate", function () {
+  const hasSession = this.sessionId != null;
+  const hasProject = this.projectId != null;
+
+  if (hasSession === hasProject) {
+    throw new Error("Chunk requires exactly one of sessionId or projectId");
+  }
+});
+
+// Phase 6B: unique to make reconcileChunks upsert safe against concurrent
+// inserts (two workers that both pass the lease check because the first
+// worker's lease expired mid-ingest). Before enabling on a live DB run
+// `bun run scripts/migrate-chunk-idx-unique.ts` to remove existing
+// duplicates; a fresh DB gets the index on first Model.init().
+chunkSchema.index({ fileId: 1, idx: 1 }, { unique: true });
+chunkSchema.index({ projectId: 1, fileId: 1 });
 chunkSchema.index(
   { text: "text" },
   { default_language: "none", name: "chunk_text" },

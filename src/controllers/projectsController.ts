@@ -3,6 +3,9 @@ import type { Request, Response } from "express";
 import { z } from "zod";
 import { ProjectModel } from "../models/Project.js";
 import { SessionModel } from "../models/Session.js";
+import { FileDocModel } from "../models/FileDoc.js";
+import { ChunkModel } from "../models/Chunk.js";
+import { deleteFileDoc } from "../services/uploads/delete.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam as parseProjectId } from "../utils/params.js";
@@ -28,6 +31,11 @@ const PatchBody = z.object({
 
 const ListQuery = z.object({
   archived: z.enum(["true", "false"]).optional(),
+});
+
+const ListFilesQuery = z.object({
+  cursor: z.string().datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
 function serializeProject(p: {
@@ -70,6 +78,59 @@ export async function listProjects(req: Request, res: Response): Promise<void> {
 
   res.setHeader("Cache-Control", "no-store");
   res.json({ items: items.map(serializeProject) });
+}
+
+export async function listProjectFiles(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const id = parseProjectId(req.params.id);
+  const userId = getUserId(res);
+  const q = ListFilesQuery.parse(req.query);
+
+  const project = await ProjectModel.findOne({ _id: id, userId })
+    .select({ _id: 1 })
+    .lean();
+  if (!project) throw AppError.notFound();
+
+  const filter: Record<string, unknown> = { projectId: id, userId };
+  if (q.cursor) filter.createdAt = { $lt: new Date(q.cursor) };
+
+  const items = await FileDocModel.find(filter)
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(q.limit + 1)
+    .select({
+      _id: 1,
+      name: 1,
+      mime: 1,
+      size: 1,
+      status: 1,
+      extract: 1,
+      error: 1,
+      createdAt: 1,
+    })
+    .lean();
+
+  const hasMore = items.length > q.limit;
+  const page = hasMore ? items.slice(0, q.limit) : items;
+  const last = page[page.length - 1];
+  const nextCursor =
+    hasMore && last?.createdAt ? last.createdAt.toISOString() : null;
+
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    items: page.map((f) => ({
+      id: String(f._id),
+      name: f.name,
+      mime: f.mime,
+      size: f.size,
+      status: f.status,
+      contextReadable:
+        f.status === "ready" && !!f.extract && (f.extract.chars ?? 0) > 0,
+      ...(f.error ? { error: f.error } : {}),
+    })),
+    nextCursor,
+  });
 }
 
 export async function createProject(
@@ -147,6 +208,14 @@ export async function deleteProject(
     { userId, projectId: doc._id },
     { $set: { projectId: null } },
   );
+
+  const files = await FileDocModel.find({ userId, projectId: doc._id })
+    .select({ _id: 1 })
+    .lean();
+  for (const file of files) {
+    await deleteFileDoc({ _id: file._id, userId });
+  }
+  await ChunkModel.deleteMany({ projectId: doc._id });
 
   await ProjectModel.deleteOne({ _id: doc._id, userId });
   res.status(204).end();

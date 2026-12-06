@@ -39,10 +39,17 @@ import { admitTurn } from "../services/chat/turnAdmission.js";
 import { MessageFeedbackModel } from "../models/MessageFeedback.js";
 import { MessageRegenerateEventModel } from "../models/MessageRegenerateEvent.js";
 
-const PostMessageBody = z.object({
+export function shouldRejectEmptyText(
+  text: string,
+  attachmentIds: readonly string[],
+): boolean {
+  return !text.trim() && attachmentIds.length === 0;
+}
+
+export const PostMessageBody = z.object({
   requestId: z.uuid().optional(),
   detachable: z.boolean().optional(),
-  text: z.string().min(1).max(100_000),
+  text: z.string().max(100_000).default(""),
   attachmentIds: z.array(z.string()).optional(),
   generation: GenerationInputSchema.optional(),
   /** Phase 3: aktifkan DeepSearch untuk turn ini. Default off. */
@@ -233,7 +240,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
   }
 }
 
-async function validateAttachments(
+export async function validateAttachments(
   rawIds: string[],
   sessionId: Types.ObjectId,
   userId: Types.ObjectId,
@@ -297,6 +304,11 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
   }
 
   const attachmentIds = body.attachmentIds ?? [];
+  // Izinkan text kosong hanya bila ada attachment valid; tolak whitespace
+  // saja tanpa attachment.
+  if (shouldRejectEmptyText(body.text, attachmentIds)) {
+    throw AppError.badRequest("Text or attachment required");
+  }
   const validate = async (): Promise<void> => {
     await validateAttachments(attachmentIds, session._id, userId);
   };
@@ -320,6 +332,18 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
     : undefined;
 
   if (admission && !admission.fresh) {
+    // Recovery: bila user message sudah persisten (crash sesudah persist
+    // sebelum publish), publikasikan sesi prep agar muncul di list.
+    const persisted = await MessageModel.exists({
+      _id: admission.userMessageId,
+      sessionId: session._id,
+    });
+    if (persisted) {
+      await SessionModel.updateOne(
+        { _id: session._id, firstRequestId: { $ne: null }, publishedAt: null },
+        { $set: { publishedAt: new Date() } },
+      );
+    }
     res.status(202).json({
       requestId: body.requestId,
       sessionId: String(session._id),
@@ -382,7 +406,14 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
 
     await SessionModel.updateOne(
       { _id: session._id },
-      { $set: { lastMessageAt: new Date() } },
+      {
+        $set: {
+          lastMessageAt: new Date(),
+          ...(session.firstRequestId && !session.publishedAt
+            ? { publishedAt: new Date() }
+            : {}),
+        },
+      },
     );
 
     await streamTurn({

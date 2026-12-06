@@ -63,6 +63,7 @@ registerTool({
         userId: ctx.userId,
         sessionId: ctx.sessionId,
         messageId: ctx.messageId,
+        signal: ctx.abortSignal,
       },
     );
 

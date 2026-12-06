@@ -50,11 +50,20 @@ const sessionSchema = new Schema(
       ref: "Project",
       default: null,
     },
+    firstRequestId: { type: String, default: null },
+    publishedAt: { type: Date, default: null },
   },
   { timestamps: true },
 );
 
 sessionSchema.index({ userId: 1, lastMessageAt: -1 });
+sessionSchema.index(
+  { userId: 1, firstRequestId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { firstRequestId: { $type: "string" } },
+  },
+);
 
 export type ISession = InferSchemaType<typeof sessionSchema>;
 

@@ -1,6 +1,11 @@
 // src/services/orchestrator/clarification.ts
 import type { Block } from "../blocks/schemas.js";
 import { detectFileAction } from "../chat/fileIntent.js";
+import { detectFileTask } from "./fileTaskContinuity.js";
+import {
+  detectObjectAmbiguity,
+  extractTextFromBlocks,
+} from "./objectAmbiguity.js";
 
 export interface ClarificationOption {
   label: string;
@@ -26,6 +31,7 @@ export interface DetectContext {
   history: Array<{
     role: string;
     blocks: Block[];
+    attachmentIds?: string[];
   }>;
   enabled: boolean;
 }
@@ -58,7 +64,16 @@ function topRecent<T extends { createdAt: Date }>(items: T[], n: number): T[] {
 export function detectClarification(
   ctx: DetectContext,
 ): ClarificationQuestion | null {
-  if (!ctx.enabled) return null;
+   if (!ctx.enabled) return null;
+
+  const fileTask = detectFileTask({
+    text: ctx.text,
+    attachmentIds: ctx.attachmentIds,
+    files: ctx.files,
+    history: ctx.history,
+  });
+  if (fileTask.kind === "clarify") return fileTask.question;
+
   if (ctx.text.trim().length === 0) return null;
   if (ctx.text.length > 200) return null;
 
@@ -215,6 +230,18 @@ export function detectClarification(
       };
     }
   }
+
+  // R4 — research object ambiguity (pemda vs perusahaan). Only fires
+  // when the topic is one whose answer differs across owners and the
+  // owner is not already established in the current turn or history.
+  const objectAmbiguity = detectObjectAmbiguity({
+    text: ctx.text,
+    history: ctx.history.map((h) => ({
+      role: h.role,
+      text: extractTextFromBlocks(h.blocks),
+    })),
+  });
+  if (objectAmbiguity) return objectAmbiguity;
 
   return null;
 }

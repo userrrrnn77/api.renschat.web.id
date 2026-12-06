@@ -78,6 +78,9 @@ async function purgeUser(
   const sessionIds = (
     await SessionModel.find({ userId }).select({ _id: 1 }).lean()
   ).map((s) => s._id);
+  const projectIds = (
+    await ProjectModel.find({ userId }).select({ _id: 1 }).lean()
+  ).map((p) => p._id);
 
   // Messages, chunks, chunk vectors, tool runs, receipts, summary jobs.
   const msgDel = await MessageModel.deleteMany({
@@ -90,7 +93,10 @@ async function purgeUser(
   });
 
   const chunkDel = await ChunkModel.deleteMany({
-    sessionId: { $in: sessionIds },
+    $or: [
+      { sessionId: { $in: sessionIds } },
+      { projectId: { $in: projectIds } },
+    ],
   });
   entities.push({
     name: "chunks",

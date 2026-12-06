@@ -89,4 +89,11 @@ export class AppError extends Error {
   static jobTimeout(msg = "Proses generate melewati batas waktu"): AppError {
     return new AppError("JOB_TIMEOUT", 504, msg);
   }
+
+  static tokenQuotaExceeded(
+    msg = "Kuota token harian habis. Coba lagi setelah pergantian hari UTC.",
+    details?: { dayUTC?: string; limit?: number; used?: number },
+  ): AppError {
+    return new AppError("TOKEN_QUOTA_EXCEEDED", 429, msg, details);
+  }
 }

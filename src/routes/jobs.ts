@@ -6,8 +6,13 @@ import { GenerationJobModel } from "../models/GenerationJob.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam } from "../utils/params.js";
+import { browserUseRouter } from "./browserUse.js";
 
 export const jobsRouter = Router();
+
+// Phase 17 — browser-use research jobs. Mounted before the generic /:id
+// route so `/browser-use/...` is not captured by it.
+jobsRouter.use("/browser-use", browserUseRouter);
 
 /**
  * GET /api/jobs/:id (§7.5). Auth + kepemilikan. Bentuk response mengikuti

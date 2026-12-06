@@ -347,8 +347,37 @@ export async function withReservedSlot<T>(
         renewal = slot
           .renew()
           .then(
-            () => {},
-            () => {},
+            (ok) => {
+              // Phase 7 — renewal failure while the turn is still
+              // running means the process no longer owns this slot.
+              // Another turn may claim it, so the effective concurrent
+              // turns can exceed the configured limit. The turn is not
+              // cancelled (receipt, cancel, and slot release remain
+              // intact); the loss is logged and surfaced as a metric
+              // so alerts.yml / log-based monitoring can react.
+              if (!ok) {
+                logger.warn(
+                  {
+                    metric: "turn.slot.renewal.lost",
+                    turnKey: slot.turnKey,
+                    userId: slot.userId,
+                    owner: slot.owner,
+                  },
+                  "turn slot renewal lost while turn still running",
+                );
+              }
+            },
+            (err) => {
+              logger.warn(
+                {
+                  err,
+                  metric: "turn.slot.renewal.error",
+                  turnKey: slot.turnKey,
+                  userId: slot.userId,
+                },
+                "turn slot renewal threw",
+              );
+            },
           )
           .finally(() => {
             renewal = undefined;

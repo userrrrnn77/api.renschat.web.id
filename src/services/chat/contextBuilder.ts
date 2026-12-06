@@ -3,8 +3,9 @@ import type { Block } from "../blocks/schemas.js";
 import type { ChatMessage } from "../llm/nvidiaClient.js";
 import { env } from "../../config/env.js";
 import { buildSystemPrompt } from "./systemPrompt.js";
-import { isRecheckIntent } from "./turnIntent.js";
+import { isRecheckIntent, isCorrectionIntent } from "./turnIntent.js";
 import { buildMemoryBlock, selectNotes } from "./userMemory.js";
+import { logger } from "../../config/logger.js";
 import {
   detectStyle,
   detectExplicitStyleHint,
@@ -647,6 +648,167 @@ function truncateForBudget(text: string, maxTokens: number): string | null {
   return `${text.slice(0, headLen)}${marker}`;
 }
 
+/**
+ * Phase 6D — truncation that preserves a markdown table header when it
+ * would otherwise be cut. Used for history assistant messages so the
+ * original column names and the first rows survive even when surrounding
+ * prose is trimmed. If the table header itself does not fit, falls back
+ * to the standard truncation.
+ */
+function truncateKeepingTable(text: string, maxTokens: number): string | null {
+  const standard = truncateForBudget(text, maxTokens);
+  if (!standard) return null;
+  // Standard truncation already preserved a table header — done.
+  if (/^\|.+\|$/m.test(standard)) return standard;
+
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (
+      /^\|.+\|$/.test(lines[i].trim()) &&
+      /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())
+    ) {
+      // Phase 6D — reserve room for the header AND up to 3 data rows.
+      // Preserving only the header drops the actual numbers (Emisi=100,
+      // Air=200) that the question is about; the criteria require the
+      // original values to reach the model. Cap at 3 rows so the
+      // reservation stays bounded and the surrounding prose keeps a
+      // usable prefix.
+      const preservedLines: string[] = [
+        lines[i].trim(),
+        lines[i + 1].trim(),
+      ];
+      let cursor = i + 2;
+      let rowsKept = 0;
+      while (cursor < lines.length && rowsKept < 3) {
+        const l = lines[cursor].trim();
+        if (!l.startsWith("|")) break;
+        preservedLines.push(l);
+        rowsKept += 1;
+        cursor += 1;
+      }
+      const headerBlock = preservedLines.join("\n");
+      const headerTokens = estimateTokens(headerBlock);
+      // + 20 safety margin for the "[table header preserved]" separator
+      // and rounding in estimateTokens.
+      const reserved = headerTokens + 20;
+      const standardBudget = maxTokens - reserved;
+      if (standardBudget <= 0) return standard;
+
+      const shrunk = truncateForBudget(text, standardBudget);
+      if (!shrunk) return standard;
+      if (/^\|.+\|$/m.test(shrunk)) return shrunk;
+
+      return `${shrunk}\n[table header preserved]\n${headerBlock}`;
+    }
+  }
+  return standard;
+}
+
+const TABLE_KEYWORD_STOPWORDS = new Set([
+  "yang",
+  "dan",
+  "atau",
+  "di",
+  "ke",
+  "dari",
+  "untuk",
+  "dengan",
+  "pada",
+  "dalam",
+  "ini",
+  "itu",
+  "adalah",
+  "berapa",
+  "bagaimana",
+  "tolong",
+  "cari",
+  "jelaskan",
+  "sebutkan",
+  "apa",
+  "adakah",
+  "apakah",
+  "sudah",
+  "bisa",
+  "the",
+  "and",
+  "or",
+  "is",
+  "are",
+  "was",
+  "were",
+  "for",
+  "with",
+  "from",
+  "this",
+  "that",
+  "these",
+  "those",
+  "what",
+  "how",
+  "why",
+  "when",
+  "where",
+  "please",
+  "can",
+  "you",
+  "tell",
+  "about",
+  "give",
+  "show",
+]);
+
+function tableKeywordList(text: string): string[] {
+  if (!text) return [];
+  return (
+    text
+      .toLowerCase()
+      .normalize("NFKC")
+      .match(/[\p{L}\p{N}]{4,}/gu)
+      ?.filter((w) => !TABLE_KEYWORD_STOPWORDS.has(w)) ?? []
+  );
+}
+
+/**
+ * Phase 6D — identify history pairs whose assistant message contains a
+ * markdown table whose keywords overlap with the current user question.
+ * These pairs are treated as evidence for this turn and receive a
+ * generous budget, so a table at the start of a long chat is not
+ * evicted by newer distractors. Capped at 3 pairs.
+ */
+function findForcedTablePairIds(
+  pairs: ContextPair[],
+  currentText: string,
+): Set<string> {
+  const forced = new Set<string>();
+  const queryKeywords = tableKeywordList(currentText);
+  if (queryKeywords.length < 2) return forced;
+
+  for (const pair of pairs) {
+    if (!pair.assistant) continue;
+    const assistantText = blocksToText(pair.assistant.blocks);
+    if (!assistantText || !/\|.+\|/.test(assistantText)) continue;
+
+    // Extract only table lines. Prose (or filler) before the table may
+    // contain thousands of characters that would otherwise dilute the
+    // keyword set and hide the table columns.
+    const tableOnly = assistantText
+      .split("\n")
+      .filter((l) => /^\|.+\|$/.test(l.trim()))
+      .join("\n");
+    if (!tableOnly) continue;
+
+    const tableKeywords = new Set(tableKeywordList(tableOnly));
+    const overlap = queryKeywords.filter((k) => tableKeywords.has(k));
+    // Loosened to ≥1 to catch queries like "berapa biaya lingkungan
+    // untuk emisi?" against tables whose only overlap is "biaya"+"emisi".
+    if (overlap.length >= 1) {
+      forced.add(String(pair.user._id));
+      if (forced.size >= 3) break;
+    }
+  }
+  return forced;
+}
+
 function isShortFollowUp(text: string): boolean {
   const trimmed = text.trim().toLowerCase();
   if (!trimmed || trimmed.length > 48) return false;
@@ -958,10 +1120,7 @@ export async function buildContext(
   }
 
   const mergedAttachmentIds = [
-    ...new Set([
-      ...input.attachmentIds,
-      ...(reference?.attachmentIds ?? []),
-    ]),
+    ...new Set([...input.attachmentIds, ...(reference?.attachmentIds ?? [])]),
   ];
   // Phase 2 — lampiran turn ini adalah bukti esensial: boleh dipotong,
   // tidak boleh hilang. Lampiran rujukan (tanpa lampiran turn ini) boleh
@@ -1021,10 +1180,31 @@ export async function buildContext(
         sessionId: input.user.sessionId ?? null,
       },
     );
+
+  // Phase 6D — when the current turn is a correction, memory must not
+  // override it. Add a system note that supersedes conflicting memory,
+  // and demote the memory block so it drops before the latest user
+  // instruction under a tight budget. The precedence rule is already in
+  // buildMemoryBlock, but a mechanical signal is needed when the budget
+  // is the limiting factor.
+  const isCorrectionTurn = isCorrectionIntent(input.currentUserText);
+  if (isCorrectionTurn) {
+    optionals.push({
+      priority: 5,
+      layer: "project",
+      essential: false,
+      message: {
+        role: "system",
+        content:
+          "User issued a correction in this turn. Follow the correction strictly; ignore any conflicting saved memory below.",
+      },
+    });
+  }
+
   const memoryBlock = buildMemoryBlock(selectedNotes);
   if (memoryBlock) {
     optionals.push({
-      priority: 30,
+      priority: isCorrectionTurn ? 999 : 30,
       layer: "project",
       essential: false,
       message: { role: "system", content: memoryBlock },
@@ -1070,8 +1250,18 @@ export async function buildContext(
   const kept: ChatMessage[] = [];
   const pairs = groupHistoryIntoPairs(input.history);
 
+  // Phase 6D — history pairs containing a table that matches the current
+  // question are evidence for this turn. They get a generous per-pair
+  // budget so a table at the start of a long chat is not evicted by
+  // newer distractors.
+  const forcedTablePairIds = findForcedTablePairIds(
+    pairs,
+    input.currentUserText,
+  );
+
   for (let i = pairs.length - 1; i >= 0; i--) {
     const pair = pairs[i];
+    const isForcedTable = forcedTablePairIds.has(String(pair.user._id));
     const uMsg = messageToChatMessage(pair.user);
     const aMsg = pair.assistant ? messageToChatMessage(pair.assistant) : null;
 
@@ -1081,6 +1271,52 @@ export async function buildContext(
 
     if (pairTokens === 0) continue;
 
+    if (isForcedTable) {
+      // Try whole pair first.
+      if (pairTokens <= remaining) {
+        if (aMsg) kept.unshift(aMsg);
+        if (uMsg) kept.unshift(uMsg);
+        remaining -= pairTokens;
+        continue;
+      }
+      // Budget tight but this pair is evidence-critical: allow a
+      // generous guaranteed budget even when remaining is near zero.
+      // 300 tokens ≈ 850 chars is enough for header + a few rows after
+      // truncateKeepingTable.
+      const forceBudget = Math.max(remaining, 300);
+      let pairRemaining = forceBudget;
+      const toPrepend: ChatMessage[] = [];
+      if (uMsg && uTokens > 0) {
+        if (uTokens <= pairRemaining) {
+          toPrepend.push(uMsg);
+          pairRemaining -= uTokens;
+        } else {
+          const t = truncateForBudget(uMsg.content as string, pairRemaining);
+          if (t) {
+            toPrepend.push({ role: uMsg.role, content: t });
+            pairRemaining -= estimateTokens(t);
+          }
+        }
+      }
+      if (toPrepend.length > 0 && aMsg && pairRemaining > 0) {
+        const t = truncateKeepingTable(aMsg.content as string, pairRemaining);
+        if (t) toPrepend.push({ role: aMsg.role, content: t });
+      }
+      if (toPrepend.length > 0) {
+        const consumed = toPrepend.reduce(
+          (sum, m) =>
+            sum +
+            (typeof m.content === "string" ? estimateTokens(m.content) : 0),
+          0,
+        );
+        remaining = Math.max(0, remaining - consumed);
+        for (let j = toPrepend.length - 1; j >= 0; j--) {
+          kept.unshift(toPrepend[j]);
+        }
+      }
+      continue;
+    }
+
     if (pairTokens <= remaining) {
       if (aMsg) kept.unshift(aMsg);
       if (uMsg) kept.unshift(uMsg);
@@ -1088,7 +1324,16 @@ export async function buildContext(
       continue;
     }
 
-    if (remaining <= 0) break;
+    if (remaining <= 0) {
+      // Do not break out: a forced table pair may still be lower in the
+      // iteration order and must be processed by its own guaranteed
+      // budget. Only break when no forced pair remains below.
+      const hasForcedBelow = pairs
+        .slice(0, i)
+        .some((p) => forcedTablePairIds.has(String(p.user._id)));
+      if (!hasForcedBelow) break;
+      continue;
+    }
 
     const hasOlderPairs = i > 0;
     const pairBudget = hasOlderPairs
@@ -1125,7 +1370,16 @@ export async function buildContext(
       }
     }
 
-    if (toPrepend.length === 0) break;
+    if (toPrepend.length === 0) {
+      // Phase 6D — truncation produced nothing (budget too small to fit
+      // even the marker). Do not break: a forced table pair at a lower
+      // index may still need its own guaranteed budget.
+      const hasForcedBelow = pairs
+        .slice(0, i)
+        .some((p) => forcedTablePairIds.has(String(p.user._id)));
+      if (!hasForcedBelow) break;
+      continue;
+    }
 
     const consumed = toPrepend.reduce(
       (sum, m) =>
@@ -1241,9 +1495,7 @@ export async function buildContext(
   const inlinedFileIds: string[] = [];
   for (const id of pendingAttachmentInlinedIds) {
     const present = messages.some(
-      (m) =>
-        typeof m.content === "string" &&
-        m.content.includes(`id='${id}'`),
+      (m) => typeof m.content === "string" && m.content.includes(`id='${id}'`),
     );
     if (present) inlinedFileIds.push(id);
   }
@@ -1252,6 +1504,35 @@ export async function buildContext(
     (sum, m) =>
       sum + (typeof m.content === "string" ? estimateTokens(m.content) : 0),
     0,
+  );
+
+  // Phase 6D — headroom + per-layer usage. Answer reserve is never
+  // consumed by history; overBudget reports a violated target.
+  logger.info(
+    {
+      metric: "rag.context.build.v1",
+      target,
+      tokenEstimate: total,
+      overBudget: total > env.TURN_CONTEXT_TOKEN_TARGET,
+      answerHeadroom: Math.max(0, target - total),
+      reservedForAnswer: layerBudget.reservedForAnswer,
+      layerBudget,
+      layerUsage,
+      layerTruncations: layerTruncations.map((t) => ({
+        layer: t.layer,
+        role: t.role,
+        dropped: t.originalTokens - t.keptTokens,
+      })),
+      forcedTablePairs: forcedTablePairIds.size,
+      isCorrectionTurn,
+      memoryIncluded: includedOptional.some(
+        (m) =>
+          m.role === "system" &&
+          typeof m.content === "string" &&
+          m.content.includes("Preferensi dan memori user"),
+      ),
+    },
+    "rag context build",
   );
 
   return {

@@ -7,6 +7,7 @@ import { FileDocModel } from "../../models/FileDoc.js";
 import { ChunkModel } from "../../models/Chunk.js";
 import { MessageModel } from "../../models/Message.js";
 import { SessionModel } from "../../models/Session.js";
+import { ProjectModel } from "../../models/Project.js";
 import { getStorage } from "../../storage/index.js";
 import { logger } from "../../config/logger.js";
 import { deleteFileDocById } from "../uploads/delete.js";
@@ -60,9 +61,19 @@ async function cleanTmp(): Promise<void> {
 
 async function cleanStaleFiles(): Promise<void> {
   const cutoff = new Date(Date.now() - STALE_FILE_MS);
+  const now = new Date();
   const stale = (await FileDocModel.find({
-    status: { $in: ["pending", "processing"] },
-    createdAt: { $lt: cutoff },
+    $or: [
+      { status: "pending", createdAt: { $lt: cutoff } },
+      {
+        status: "processing",
+        createdAt: { $lt: cutoff },
+        $or: [
+          { ingestLeaseUntil: null },
+          { ingestLeaseUntil: { $lt: now } },
+        ],
+      },
+    ],
   })
     .select({ _id: 1, storage: 1 })
     .lean()) as unknown as StorageRef[];
@@ -97,6 +108,7 @@ async function cleanOrphanUploads(): Promise<void> {
   const cutoff = new Date(Date.now() - STALE_FILE_MS);
   const candidates = (await FileDocModel.find({
     origin: "upload",
+    projectId: null,
     status: "ready",
     createdAt: { $lt: cutoff },
   })
@@ -142,8 +154,10 @@ async function cleanOrphanUploads(): Promise<void> {
 
 async function cleanOrphans(): Promise<void> {
   const sessionIds = (await SessionModel.distinct("_id")) as Types.ObjectId[];
+  const projectIds = (await ProjectModel.distinct("_id")) as Types.ObjectId[];
 
   const orphanFiles = (await FileDocModel.find({
+    projectId: null,
     sessionId: { $nin: sessionIds },
   })
     .select({ _id: 1, storage: 1 })
@@ -159,13 +173,51 @@ async function cleanOrphans(): Promise<void> {
     }
   }
 
+  const orphanProjectFiles = (await FileDocModel.find({
+    projectId: { $ne: null, $nin: projectIds },
+  })
+    .select({ _id: 1, storage: 1 })
+    .lean()) as unknown as StorageRef[];
+
+  let deletedProjectFiles = 0;
+  for (const f of orphanProjectFiles) {
+    try {
+      await deleteFileDocById(f._id);
+      deletedProjectFiles++;
+    } catch (err) {
+      logger.warn(
+        { err, fileId: String(f._id) },
+        "cleanup orphan project file failed",
+      );
+    }
+  }
+
   const chunkDel = await ChunkModel.deleteMany({
+    projectId: null,
     sessionId: { $nin: sessionIds },
   });
   const deletedChunks = chunkDel.deletedCount ?? 0;
 
-  if (deletedFiles > 0 || deletedChunks > 0) {
-    logger.info({ deletedFiles, deletedChunks }, "cleanup: orphans removed");
+  const projectChunkDel = await ChunkModel.deleteMany({
+    projectId: { $ne: null, $nin: projectIds },
+  });
+  const deletedProjectChunks = projectChunkDel.deletedCount ?? 0;
+
+  if (
+    deletedFiles > 0 ||
+    deletedProjectFiles > 0 ||
+    deletedChunks > 0 ||
+    deletedProjectChunks > 0
+  ) {
+    logger.info(
+      {
+        deletedFiles,
+        deletedProjectFiles,
+        deletedChunks,
+        deletedProjectChunks,
+      },
+      "cleanup: orphans removed",
+    );
   }
 }
 

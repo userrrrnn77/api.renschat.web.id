@@ -54,6 +54,35 @@ interface RawTextChunk {
   text: string;
 }
 
+// Phase 6C — text hydration must re-apply the caller's scope filter.
+// A ChunkVector row that survives from a session the caller did not
+// authorize (stale data, migration remnant) must not be turned into a
+// text result. Dropping out-of-scope rows here is the invariant; the
+// vector was scored against a candidate the caller did not permit.
+async function hydrateChunkText(
+  ids: Types.ObjectId[],
+  filter: Record<string, unknown>,
+  source: "mongo" | "atlas",
+): Promise<Map<string, RawTextChunk>> {
+  if (ids.length === 0) return new Map();
+  const rows = (await ChunkModel.find({ _id: { $in: ids }, ...filter })
+    .select({ _id: 1, fileId: 1, idx: 1, text: 1 })
+    .lean()) as unknown as RawTextChunk[];
+  if (rows.length !== ids.length) {
+    logger.warn(
+      {
+        metric: "rag.vector.hydrate.v1",
+        source,
+        requested: ids.length,
+        hydrated: rows.length,
+        droppedByScope: ids.length - rows.length,
+      },
+      "vector text hydration dropped out-of-scope chunks",
+    );
+  }
+  return new Map(rows.map((d) => [String(d._id), d]));
+}
+
 class MongoVectorStore implements VectorStore {
   async search(
     queryVec: number[],
@@ -119,13 +148,7 @@ class MongoVectorStore implements VectorStore {
     const top = scored.slice(0, limit);
 
     const ids = top.map((c) => c.chunkId);
-    const textDocs =
-      ids.length > 0
-        ? ((await ChunkModel.find({ _id: { $in: ids } })
-            .select({ _id: 1, fileId: 1, idx: 1, text: 1 })
-            .lean()) as unknown as RawTextChunk[])
-        : [];
-    const textById = new Map(textDocs.map((d) => [String(d._id), d]));
+    const textById = await hydrateChunkText(ids, filter, "mongo");
 
     const results: VectorSearchResult[] = [];
     for (const candidate of top) {
@@ -174,9 +197,240 @@ class MongoVectorStore implements VectorStore {
   }
 }
 
+// ── Atlas native adapter (Phase 6C) ───────────────────────────
+// Activated by env.RAG_VECTOR_STORE=atlas. See
+// docs/phase6c-atlas-vector-index.md. Never assumes the index exists:
+// probes readiness, caches the result for RAG_ATLAS_READY_CHECK_MS,
+// and falls back to MongoVectorStore when RAG_ATLAS_ALLOW_FALLBACK is
+// true. On error the readiness cache is invalidated and the next call
+// re-probes.
+export class AtlasVectorStore implements VectorStore {
+  private readonly fallback = new MongoVectorStore();
+  private ready: boolean | null = null;
+  private lastCheckAt = 0;
+  private lastError: string | null = null;
+
+  async search(
+    queryVec: number[],
+    filter: Record<string, unknown>,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<VectorSearchResult[]> {
+    if (signal?.aborted) return [];
+    if (queryVec.length !== env.EMBEDDING_DIM) return [];
+
+    const ready = await this.checkReady();
+    if (!ready) {
+      if (env.RAG_ATLAS_ALLOW_FALLBACK) {
+        logger.info(
+          {
+            metric: "rag.vector.atlas.not-ready",
+            reason: this.lastError,
+            fallback: "mongo",
+          },
+          "atlas vector search not ready; falling back to mongo",
+        );
+        return this.fallback.search(queryVec, filter, limit, signal);
+      }
+      return [];
+    }
+
+    try {
+      return await this.atlasSearch(queryVec, filter, limit, signal);
+    } catch (err) {
+      this.ready = false;
+      this.lastCheckAt = 0;
+      this.lastError = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        { err, metric: "rag.vector.atlas.failed" },
+        "atlas vector search failed; invalidating readiness cache",
+      );
+      if (env.RAG_ATLAS_ALLOW_FALLBACK) {
+        return this.fallback.search(queryVec, filter, limit, signal);
+      }
+      return [];
+    }
+  }
+
+  private async checkReady(): Promise<boolean> {
+    const now = Date.now();
+    if (
+      this.ready !== null &&
+      now - this.lastCheckAt < env.RAG_ATLAS_READY_CHECK_MS
+    ) {
+      return this.ready;
+    }
+
+    const indexName = env.RAG_ATLAS_INDEX_NAME;
+    if (!indexName) {
+      this.ready = false;
+      this.lastError = "RAG_ATLAS_INDEX_NAME missing";
+      this.lastCheckAt = now;
+      return false;
+    }
+
+    // Primary probe: list search indexes (MongoDB 7.0.2+). If the server
+    // does not support the stage (plain MongoDB, older Atlas tier), fall
+    // through to a $vectorSearch probe.
+    try {
+      // $listSearchIndexes is MongoDB 7.0.2+ and not yet in the driver's
+      // PipelineStage union. Cast through unknown; the runtime accepts it.
+      const pipeline = [
+        { $listSearchIndexes: {} },
+      ] as unknown as Parameters<typeof ChunkVectorModel.aggregate>[0];
+      const rows = (await ChunkVectorModel.aggregate(pipeline)) as Array<{
+        name?: string;
+        queryable?: boolean;
+        status?: string;
+      }>;
+      const match = rows.find((r) => r.name === indexName);
+      this.ready = Boolean(match && match.queryable);
+      this.lastError = !match
+        ? `index ${indexName} not found`
+        : match.queryable
+          ? null
+          : `index ${indexName} not queryable (status=${
+              match.status ?? "unknown"
+            })`;
+      this.lastCheckAt = now;
+      return this.ready;
+    } catch {
+      /* fall through to $vectorSearch probe */
+    }
+
+    try {
+      await ChunkVectorModel.aggregate([
+        {
+          $vectorSearch: {
+            index: indexName,
+            path: "embedding",
+            queryVector: new Array(env.EMBEDDING_DIM).fill(0),
+            numCandidates: 1,
+            limit: 1,
+            filter: {},
+          },
+        },
+        { $limit: 1 },
+        { $project: { _id: 0 } },
+      ]);
+      this.ready = true;
+      this.lastError = null;
+      this.lastCheckAt = now;
+      return true;
+    } catch (probeErr) {
+      this.ready = false;
+      this.lastError =
+        probeErr instanceof Error ? probeErr.message : String(probeErr);
+      this.lastCheckAt = now;
+      logger.warn(
+        { probeErr, metric: "rag.vector.atlas.probe" },
+        "atlas readiness probe failed",
+      );
+      return false;
+    }
+  }
+
+  private async atlasSearch(
+    queryVec: number[],
+    filter: Record<string, unknown>,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<VectorSearchResult[]> {
+    const startedAt = Date.now();
+    const indexName = env.RAG_ATLAS_INDEX_NAME;
+    if (!indexName) return [];
+    const numCandidates = Math.max(
+      limit * env.RAG_ATLAS_NUM_CANDIDATES_MULTIPLIER,
+      limit,
+    );
+
+    const rows = (await ChunkVectorModel.aggregate([
+      {
+        $vectorSearch: {
+          index: indexName,
+          path: "embedding",
+          queryVector: queryVec,
+          numCandidates,
+          limit,
+          filter: {
+            ...filter,
+            embeddingModel: env.EMBEDDING_MODEL,
+            dimension: env.EMBEDDING_DIM,
+          },
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          chunkId: 1,
+          fileId: 1,
+          idx: 1,
+          sim: { $meta: "vectorSearchScore" },
+        },
+      },
+    ])) as Array<{
+      chunkId: Types.ObjectId;
+      fileId: Types.ObjectId;
+      idx: number;
+      sim: number;
+    }>;
+
+    if (signal?.aborted) return [];
+
+    const textById = await hydrateChunkText(
+      rows.map((r) => r.chunkId),
+      filter,
+      "atlas",
+    );
+
+    const results: VectorSearchResult[] = [];
+    for (const row of rows) {
+      const doc = textById.get(String(row.chunkId));
+      if (!doc) continue;
+      results.push({
+        chunkId: row.chunkId,
+        fileId: row.fileId,
+        idx: row.idx,
+        text: doc.text,
+        sim: row.sim,
+      });
+    }
+
+    logger.info(
+      {
+        metric: "rag.vector.search.v1",
+        source: "atlas",
+        candidatesNew: rows.length,
+        candidatesLegacy: 0,
+        candidatesScored: rows.length,
+        bytesRead: 0,
+        latencyMs: Date.now() - startedAt,
+        returned: results.length,
+        numCandidates,
+        index: indexName,
+        embeddingModel: env.EMBEDDING_MODEL,
+        dimension: env.EMBEDDING_DIM,
+      },
+      "vector search (atlas)",
+    );
+
+    return results;
+  }
+}
+
 let instance: VectorStore | null = null;
 
 export function getVectorStore(): VectorStore {
-  if (!instance) instance = new MongoVectorStore();
+  if (!instance) {
+    instance =
+      env.RAG_VECTOR_STORE === "atlas"
+        ? new AtlasVectorStore()
+        : new MongoVectorStore();
+  }
   return instance;
+}
+
+/** Test hook — reset singleton so a new env value is honored. */
+export function __resetVectorStoreForTests(): void {
+  instance = null;
 }

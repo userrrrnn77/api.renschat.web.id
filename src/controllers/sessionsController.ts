@@ -2,6 +2,7 @@
 
 import type { Request, Response } from "express";
 import { z } from "zod";
+import { Types } from "mongoose";
 import { SessionModel } from "../models/Session.js";
 import { MessageModel } from "../models/Message.js";
 import { FileDocModel } from "../models/FileDoc.js";
@@ -21,6 +22,8 @@ import { listToolNames } from "../services/tools/registry.js";
 
 const CreateBody = z.object({
   title: z.string().min(1).max(200).trim().optional(),
+  projectId: z.string().regex(/^[a-f0-9]{24}$/i).optional(),
+  firstRequestId: z.string().min(1).max(128).optional(),
 });
 
 const PatchBody = z.object({
@@ -36,6 +39,7 @@ const PatchBody = z.object({
 const ListQuery = z.object({
   cursor: z.string().datetime().optional(),
   limit: z.coerce.number().int().min(1).max(50).default(20),
+  projectId: z.string().regex(/^[a-f0-9]{24}$/i).optional(),
 });
 
 const GetQuery = z.object({
@@ -92,6 +96,15 @@ export async function listSessions(req: Request, res: Response): Promise<void> {
   const userId = getUserId(res);
 
   const filter: Record<string, unknown> = { userId, archived: false };
+  // Sesi prep (firstRequestId) tersembunyi sampai user message persisten.
+  // Sesi lama tanpa firstRequestId tetap terlihat, termasuk saat filter
+  // projectId dan pagination cursor aktif.
+  filter.$nor = [{ firstRequestId: { $ne: null }, publishedAt: null }];
+  if (q.projectId) {
+    // Filter di DB sebelum pagination; cursor tetap konsisten dan sesi lama
+    // tanpa projectId tetap terjangkau lewat GET /api/sessions tanpa filter.
+    filter.projectId = new Types.ObjectId(q.projectId);
+  }
   if (q.cursor) filter.lastMessageAt = { $lt: new Date(q.cursor) };
 
   const items = await SessionModel.find(filter)
@@ -113,12 +126,62 @@ export async function createSession(
   res: Response,
 ): Promise<void> {
   const body = CreateBody.parse(req.body);
-  const s = await SessionModel.create({
-    userId: getUserId(res),
-    title: body.title ?? "New Chat",
-    titleAuto: body.title === undefined,
-  });
-  res.status(201).json(serializeSession(s));
+  const userId = getUserId(res);
+
+  // Idempoten per (userId, firstRequestId): dua request bersamaan atau
+  // retry setelah response create hilang memakai sesi yang sama.
+  if (body.firstRequestId) {
+    const existing = await SessionModel.findOne({
+      userId,
+      firstRequestId: body.firstRequestId,
+    }).lean();
+    if (existing) {
+      res.status(200).json(serializeSession(existing));
+      return;
+    }
+  }
+
+  let projectId: Types.ObjectId | undefined;
+  if (body.projectId) {
+    const project = await ProjectModel.findOne({
+      _id: body.projectId,
+      userId,
+      archived: false,
+    })
+      .select({ _id: 1 })
+      .lean();
+    if (!project) throw AppError.badRequest("Project not found or archived");
+    projectId = project._id as Types.ObjectId;
+  }
+
+  try {
+    const s = await SessionModel.create({
+      userId,
+      title: body.title ?? "New Chat",
+      titleAuto: body.title === undefined,
+      ...(projectId ? { projectId } : {}),
+      ...(body.firstRequestId ? { firstRequestId: body.firstRequestId } : {}),
+    });
+    res.status(201).json(serializeSession(s));
+  } catch (err) {
+    if (
+      body.firstRequestId &&
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      err.code === 11000
+    ) {
+      const winner = await SessionModel.findOne({
+        userId,
+        firstRequestId: body.firstRequestId,
+      }).lean();
+      if (winner) {
+        res.status(200).json(serializeSession(winner));
+        return;
+      }
+    }
+    throw err;
+  }
 }
 
 export async function getSession(req: Request, res: Response): Promise<void> {

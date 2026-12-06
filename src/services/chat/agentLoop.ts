@@ -12,10 +12,11 @@ import type { Block } from "../blocks/schemas.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { BlockEmitter } from "./blockEmitter.js";
+import { sanitizeFinalText } from "./responseSanitizer.js";
 import {
-  StreamingResponseSanitizer,
-  sanitizeFinalText,
-} from "./responseSanitizer.js";
+  PublicStreamGate,
+  type PublicGateFinishReason,
+} from "./publicStreamGate.js";
 import type { ClarificationQuestion } from "../orchestrator/clarification.js";
 import {
   ClarificationTimeoutError,
@@ -29,6 +30,10 @@ import {
   type ToolResult,
   type ToolDef,
 } from "../tools/registry.js";
+import {
+  checkToolCallPermission,
+  inspectToolResultForAgent,
+} from "./toolResultInspect.js";
 import type { GenerationPlan } from "../generation/plan.js";
 import { getProvider, type ReasoningEffort } from "../llm/provider.js";
 import { classifyProviderError } from "../llm/errorClassify.js";
@@ -300,6 +305,8 @@ function commandFailureCode(code: string | undefined): string {
       return "COMMAND_INVALID_INPUT";
     case "TIMEOUT":
       return "COMMAND_TIMEOUT";
+    case "ABORTED":
+      return "COMMAND_ABORTED";
     case "RATE_LIMIT":
       return "COMMAND_RATE_LIMIT";
     case "COMMAND_NOT_ALLOWED":
@@ -362,6 +369,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
   let natural = false;
   let hadSuccessfulTool = false;
   let forcedSynthesis = false;
+  // Phase 5 — first-public-token latency measurement (across iterations).
+  const turnStartedAt = performance.now();
+  let turnFirstApprovedLogged = false;
 
   const workingMessages: ChatMessage[] = [...input.messages];
   let currentTools = input.fileAction
@@ -433,10 +443,6 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       aborted = true;
       break;
     }
-
-    // Sanitizer per-iterasi: mencegah raw tool-call XML dari model
-    // pernah mencapai parser → emitter → SSE → TextBlock.
-    const sanitizer = new StreamingResponseSanitizer();
 
     const publicLine = makePublicLineFilter(listToolNames());
 
@@ -567,6 +573,15 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     let firstContentOrToolSeen = false;
     let iterFinishReason: string | null = null;
 
+    // Phase 5 — gate is the single decision point for public text before
+    // SSE emit and before persistence. onEmit feeds the FenceParser; the
+    // parser drives emitter.delta + visibleText, so rejected content
+    // never reaches either path.
+    const gate = new PublicStreamGate((chunk) => {
+      parser.feed(chunk);
+      iterContent += chunk;
+    });
+
     try {
       const stream = provider.streamCompletion({
         model: input.model,
@@ -616,11 +631,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             firstContentOrToolSeen = true;
             thinking.end();
           }
-          const safe = sanitizer.push(chunk.content);
-          if (safe) {
-            parser.feed(safe);
-            iterContent += safe;
-          }
+          gate.push(chunk.content);
         }
 
         if (chunk.toolCalls) {
@@ -658,12 +669,38 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     thinking.end();
 
-    const tail = sanitizer.finish();
-    if (tail) {
-      parser.feed(tail);
-      iterContent += tail;
-    }
+    // Phase 5 — finalize the gate with the actual outcome. All reasons
+    // drain through the sanitizer; the sanitizer drops any partial-tag
+    // tail. `reason` only affects logging.
+    const finishReason: PublicGateFinishReason = aborted
+      ? "abort"
+      : iterError
+        ? "error"
+        : "done";
+    gate.finalize(finishReason);
     parser.finish();
+
+    // Log the first-public-token latency once per turn.
+    if (!turnFirstApprovedLogged) {
+      const stats = gate.stats();
+      if (stats.firstApprovedLatencyMs !== null) {
+        turnFirstApprovedLogged = true;
+        logger.info(
+          {
+            metric: "public.first_token.v1",
+            runId: String(input.messageId),
+            iteration: iter,
+            turnLatencyMs: Math.round(performance.now() - turnStartedAt),
+            gateFirstChunkLatencyMs: stats.firstChunkLatencyMs,
+            gateFirstApprovedLatencyMs: stats.firstApprovedLatencyMs,
+            gateOverheadMs: stats.gateOverheadMs,
+            decisionsCount: stats.decisionsCount,
+            approvedChars: stats.totalApproved,
+          },
+          "first public token",
+        );
+      }
+    }
 
     // Fase 2: putuskan nasib teks pembuka pada turn file.
     // - Ada tool call → buang (blok file akan keluar saat tool.run).
@@ -917,75 +954,84 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             "UNEXPECTED_FILE",
             "Nama file tidak termasuk langkah yang belum selesai.",
           );
-        } else if (
-          tool &&
-          tool.kind === "media" &&
-          !input.allowedTools.has(tool.name)
-        ) {
-          // §8.5: tool media di luar allowlist turn ini tidak dijalankan.
-          toolResult = errorResult(
-            "TOOL_NOT_ALLOWED",
-            `Tool ${tool.name} is not allowed for this request`,
-          );
-        } else if (
-          !currentTools.some((def) => def.function.name === call.name)
-        ) {
-          toolResult = errorResult(
-            "TOOL_NOT_ALLOWED",
-            "Tindakan ini tidak tersedia pada langkah ini.",
-          );
-        } else if (!tool) {
-          toolResult = errorResult(
-            "TOOL_NOT_FOUND",
-            `Tool ${call.name} does not exist`,
-            { available: listToolNames() },
-          );
         } else {
-          let duplicateResult: ToolResult | undefined;
-          if (tool.name === "inspect_image") {
-            try {
-              const parsedArgs = JSON.parse(call.args || "{}") as {
-                fileId?: unknown;
-              };
-              const fileId =
-                typeof parsedArgs.fileId === "string"
-                  ? parsedArgs.fileId
-                  : null;
-              if (fileId) {
-                if (inspectedFileIds.has(fileId)) {
-                  duplicateResult = errorResult(
-                    "ALREADY_INSPECTED",
-                    "Gambar ini sudah dibaca ulang pada turn ini. Gunakan hasil sebelumnya untuk menjawab, atau akhiri dengan kendala spesifik lalu minta user crop area soal atau tulis opsi yang hilang.",
-                  );
-                } else {
-                  inspectedFileIds.add(fileId);
-                }
-              }
-            } catch {
-              // biarkan executeWithRepair melaporkan INVALID_JSON
-            }
-          }
-          if (duplicateResult !== undefined) {
-            toolResult = duplicateResult;
-          } else {
-            toolResult = await executeWithRepair(
-              tool,
-              call.args,
-              {
-                userId: input.userId,
-                sessionId: input.sessionId,
-                messageId: input.messageId,
-                abortSignal: input.signal,
-                emit: input.sseSend,
-                emitBlock: (b) => emitter.emitAtomic(b),
-                iteration: iter,
-                generation: input.generation,
-                askClarification: input.askClarification,
-              },
-              input.fileAction,
-              input.resolveMediaAspect,
-              input.fileActionOverride,
+          // Phase 4: server-side permission gate before any side effect.
+          // Preserves the previous check order (media allowlist →
+          // currentTools allowlist → tool existence) so error codes and
+          // messages stay identical for existing callers. Tested via
+          // checkToolCallPermission.
+          const permission = checkToolCallPermission({
+            callName: call.name,
+            toolExists: Boolean(tool),
+            ...(tool?.kind !== undefined ? { toolKind: tool.kind } : {}),
+            inCurrentAllowlist: currentTools.some(
+              (def) => def.function.name === call.name,
+            ),
+            inMediaAllowlist: Boolean(
+              tool && input.allowedTools.has(tool.name),
+            ),
+          });
+          if (!permission.allowed) {
+            toolResult =
+              permission.errorCode === "TOOL_NOT_FOUND"
+                ? errorResult(permission.errorCode, permission.message, {
+                    available: listToolNames(),
+                  })
+                : errorResult(permission.errorCode, permission.message);
+          } else if (!tool) {
+            // Defensive: checkToolCallPermission rejects this branch.
+            toolResult = errorResult(
+              "TOOL_NOT_FOUND",
+              `Tool ${call.name} does not exist`,
+              { available: listToolNames() },
             );
+          } else {
+            let duplicateResult: ToolResult | undefined;
+            if (tool.name === "inspect_image") {
+              try {
+                const parsedArgs = JSON.parse(call.args || "{}") as {
+                  fileId?: unknown;
+                };
+                const fileId =
+                  typeof parsedArgs.fileId === "string"
+                    ? parsedArgs.fileId
+                    : null;
+                if (fileId) {
+                  if (inspectedFileIds.has(fileId)) {
+                    duplicateResult = errorResult(
+                      "ALREADY_INSPECTED",
+                      "Gambar ini sudah dibaca ulang pada turn ini. Gunakan hasil sebelumnya untuk menjawab, atau akhiri dengan kendala spesifik lalu minta user crop area soal atau tulis opsi yang hilang.",
+                    );
+                  } else {
+                    inspectedFileIds.add(fileId);
+                  }
+                }
+              } catch {
+                // biarkan executeWithRepair melaporkan INVALID_JSON
+              }
+            }
+            if (duplicateResult !== undefined) {
+              toolResult = duplicateResult;
+            } else {
+              toolResult = await executeWithRepair(
+                tool,
+                call.args,
+                {
+                  userId: input.userId,
+                  sessionId: input.sessionId,
+                  messageId: input.messageId,
+                  abortSignal: input.signal,
+                  emit: input.sseSend,
+                  emitBlock: (b) => emitter.emitAtomic(b),
+                  iteration: iter,
+                  generation: input.generation,
+                  askClarification: input.askClarification,
+                },
+                input.fileAction,
+                input.resolveMediaAspect,
+                input.fileActionOverride,
+              );
+            }
           }
         }
       } catch (err) {
@@ -1026,10 +1072,43 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
       if (terminalFirstStep && call.name === "run_command" && !toolResult.ok) {
         const code = commandFailureCode(toolResult.errorCode);
+        // Phase 6F — surface a human-readable message alongside the
+        // machine code. The tool result content carries the per-command
+        // detail; use it when available so users don't see a bare
+        // "COMMAND_TIMEOUT" as the only feedback.
+        const message = (() => {
+          try {
+            const parsed = JSON.parse(toolResult.content) as {
+              message?: unknown;
+            };
+            if (
+              typeof parsed.message === "string" &&
+              parsed.message.trim()
+            ) {
+              return parsed.message;
+            }
+          } catch {
+            // fall through
+          }
+          switch (code) {
+            case "COMMAND_TIMEOUT":
+              return "Perintah melewati batas waktu.";
+            case "COMMAND_ABORTED":
+              return "Perintah dibatalkan.";
+            case "COMMAND_INVALID_INPUT":
+              return "Argumen perintah tidak valid.";
+            case "COMMAND_NOT_ALLOWED":
+              return "Perintah tidak terdaftar pada terminal.";
+            case "COMMAND_RATE_LIMIT":
+              return "Batas pemakaian perintah tercapai. Coba lagi nanti.";
+            default:
+              return "Perintah gagal dijalankan.";
+          }
+        })();
 
-        input.callbacks.onToolEnd(call.id, false, code);
+        input.callbacks.onToolEnd(call.id, false, message);
         errorCode = code;
-        error = code;
+        error = message;
         break agentIterations;
       }
 
@@ -1071,9 +1150,37 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         toolResult.ok ? undefined : toolResult.errorCode,
       );
 
+      // Phase 4: bounded inspection before the tool result is handed
+      // back to the agent. Limits per-result context growth, tracks
+      // suspicious markers in a bounded prefix, and records the reason
+      // (with origin + sizes) without logging the content itself. The
+      // tool_call_id still ties the content to the assistant tool call,
+      // so the model retains which tool produced it.
+      const inspected = inspectToolResultForAgent({
+        name: call.name,
+        ok: toolResult.ok,
+        content: toolResult.content,
+        ...(toolResult.errorCode !== undefined
+          ? { errorCode: toolResult.errorCode }
+          : {}),
+      });
+      if (inspected.truncated || inspected.flags.length > 0) {
+        logger.info(
+          {
+            metric: "tool.result.inspect.v1",
+            runId: String(input.messageId),
+            tool: call.name,
+            ok: toolResult.ok,
+            reason: inspected.reason,
+            originalChars: toolResult.content.length,
+            keptChars: inspected.content.length,
+          },
+          "tool result inspected",
+        );
+      }
       workingMessages.push({
         role: "tool",
-        content: toolResult.content,
+        content: inspected.content,
         tool_call_id: call.id,
       });
 

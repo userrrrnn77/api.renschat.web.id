@@ -1,11 +1,16 @@
 // src/services/tools/webScrape.ts
 import { z } from "zod";
-import dns from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { URL } from "node:url";
-import { chromium } from "playwright";
 import { registerTool, errorResult, okResult } from "./registry.js";
+import {
+  readWebPage,
+  type WebReadRequest,
+  type WebReadResult,
+  type WebReadStatus,
+  type WebReader,
+} from "./webReader.js";
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
 import { redisClient } from "../../config/redis.js";
@@ -15,6 +20,11 @@ import {
   checkTitle,
   checkContentScore,
 } from "./webScrapeBlocklist.js";
+import {
+  resolvePublicAddress,
+  validateScrapeUrl,
+  type DnsResolver,
+} from "./webScrapeAddressPolicy.js";
 import TurndownService from "turndown";
 import sanitizeHtml from "sanitize-html";
 
@@ -30,36 +40,6 @@ const UA = "RensChatBot/1.0";
 
 // ─── SSRF & DNS Pinning Helpers ───────────────────────────────────────────
 
-function isPrivateIp(ip: string): boolean {
-  if (ip.includes(":")) {
-    // IPv6 check
-    if (ip === "::1" || ip === "0:0:0:0:0:0:0:1") return true;
-    if (ip.startsWith("fc") || ip.startsWith("fd")) return true; // fc00::/7
-    if (
-      ip.startsWith("fe8") ||
-      ip.startsWith("fe9") ||
-      ip.startsWith("fea") ||
-      ip.startsWith("feb")
-    )
-      return true; // fe80::/10
-    if (ip.startsWith("::ffff:")) {
-      return isPrivateIp(ip.replace("::ffff:", ""));
-    }
-    return false;
-  }
-
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4) return true;
-  const [a, b] = parts;
-  if (a === 127) return true;
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 0) return true;
-  return false;
-}
-
 const MIN_MEANINGFUL_CHARS = 200;
 
 export interface FetchOpts {
@@ -67,6 +47,8 @@ export interface FetchOpts {
   redirectsLeft?: number;
   /** Test-only: allow private IP targets. */
   allowPrivate?: boolean;
+  /** Test-only: inject DNS resolver untuk fixture address policy. */
+  resolver?: DnsResolver;
 }
 
 export class AbortError extends Error {
@@ -89,7 +71,7 @@ export async function fetchWithSSRF(
   maxBytes: number,
   opts: FetchOpts = {},
 ): Promise<SafeResponse> {
-  const { signal, allowPrivate = false } = opts;
+  const { signal, allowPrivate = false, resolver } = opts;
   const redirectsLeft = opts.redirectsLeft ?? env.WEB_SCRAPE_MAX_REDIRECTS;
 
   if (signal?.aborted) throw new AbortError("ABORTED");
@@ -101,41 +83,16 @@ export async function fetchWithSSRF(
     throw new Error("SSRF_BLOCKED: URL tidak valid");
   }
 
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error("SSRF_BLOCKED: Skema URL tidak didukung");
-  }
-  // allowPrivate = trust boundary eksplisit (test server / target internal
-  // yang sudah disetujui), jadi port non-standar diizinkan di jalur ini.
-  if (
-    !allowPrivate &&
-    url.port !== "" &&
-    url.port !== "80" &&
-    url.port !== "443"
-  ) {
-    throw new Error("SSRF_BLOCKED: Port tidak didukung");
-  }
-  if (url.username || url.password) {
-    throw new Error("SSRF_BLOCKED: URL tidak boleh mengandung kredensial");
-  }
+  // Kebijakan URL terpadu: protokol, port, kredensial.
+  validateScrapeUrl(url, allowPrivate);
 
-  let addresses;
-  try {
-    addresses = await dns.lookup(url.hostname, { all: true });
-  } catch {
-    throw new Error("CONTENT_UNAVAILABLE: Gagal resolve DNS");
-  }
-
-  let validIp: string | null = null;
-  for (const addr of addresses) {
-    if (allowPrivate || !isPrivateIp(addr.address)) {
-      validIp = addr.address;
-      break;
-    }
-  }
-
-  if (!validIp) {
-    throw new Error("SSRF_BLOCKED: IP privat/loopback terdeteksi");
-  }
+  // DNS pinning: resolve sekali, koneksi ke IP hasil resolve. Resolver
+  // dapat diinjeksi untuk fixture; default memakai dns.lookup.
+  const validIp = await resolvePublicAddress(
+    url.hostname,
+    resolver,
+    allowPrivate,
+  );
 
   return new Promise<SafeResponse>((resolve, reject) => {
     const client = url.protocol === "https:" ? https : http;
@@ -215,6 +172,7 @@ export async function fetchWithSSRF(
           fetchWithSSRF(nextUrl, timeoutMs, maxBytes, {
             signal,
             allowPrivate,
+            resolver,
             redirectsLeft: redirectsLeft - 1,
           })
             .then(resolve)
@@ -320,6 +278,44 @@ const RESERVE_READ = `
   if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], 3600) end
   return 0
 `;
+
+// Per (user, domain) hourly limit — Phase 7. Fail-open like reserveRead
+// so a Redis outage never blocks reading.
+async function reserveDomainRead(
+  userId: string,
+  hostname: string,
+): Promise<void> {
+  if (!hostname) return;
+  const key = `genui:ratelimit:webread:dom:${userId}:${hostname.toLowerCase()}`;
+  let retryAfter: number;
+  try {
+    retryAfter = Number(
+      await redisClient.eval(
+        RESERVE_READ,
+        1,
+        key,
+        env.WEB_READ_DOMAIN_HOURLY_LIMIT,
+      ),
+    );
+  } catch (err) {
+    logger.warn(
+      {
+        errName: err instanceof Error ? err.name : "unknown",
+        errMessage:
+          err instanceof Error ? err.message.slice(0, 200) : "",
+      },
+      "Redis domain rate limit failed, allowing request",
+    );
+    return;
+  }
+  if (retryAfter > 0) {
+    throw new ScrapeLimitError(
+      "RATE_LIMIT",
+      `Kuota domain ${hostname} per pengguna tercapai.`,
+      retryAfter,
+    );
+  }
+}
 
 async function reserveRead(userId: string): Promise<void> {
   let retryAfter: number;
@@ -542,53 +538,18 @@ async function fetchWithRender(
   urlStr: string,
   signal?: AbortSignal,
 ): Promise<{ html: string; finalUrl: string; status: number }> {
-  if (signal?.aborted) throw new AbortError("ABORTED");
-
-  const browser = await chromium.launch({ headless: true });
-  let aborted = false;
-  const onAbort = () => {
-    aborted = true;
-    void browser.close().catch(() => {});
-  };
-  if (signal) signal.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    const page = await browser.newPage({ javaScriptEnabled: true });
-
-    // SSRF guard untuk request browser termasuk subrequest.
-    await page.route("**/*", async (route) => {
-      const reqUrl = route.request().url();
-      try {
-        const u = new URL(reqUrl);
-        const addrs = await dns.lookup(u.hostname, { all: true });
-        const hasPrivate = addrs.some((addr) => isPrivateIp(addr.address));
-        if (hasPrivate) return route.abort();
-      } catch {
-        return route.abort();
-      }
-      return route.continue();
-    });
-
-    if (aborted || signal?.aborted) throw new AbortError("ABORTED");
-
-    const response = await page.goto(urlStr, {
-      waitUntil: "networkidle",
-      timeout: env.WEB_SCRAPE_TIMEOUT_MS,
-    });
-    if (!response) throw new Error("CONTENT_UNAVAILABLE: Navigasi tanpa respons");
-    const status = response.status();
-    if (status === 429) throw upstreamLimit(response.headers()["retry-after"]);
-    if (status >= 400) throw new Error(`CONTENT_UNAVAILABLE: HTTP ${status}`);
-    const finalUrl = page.url();
-    const html = await page.content();
-    return { html, finalUrl, status };
-  } catch (err) {
-    if (aborted || signal?.aborted) throw new AbortError("ABORTED");
-    throw err;
-  } finally {
-    if (signal) signal.removeEventListener("abort", onAbort);
-    await browser.close().catch(() => {});
-  }
+  // Render mode memakai Playwright/Chromium yang melakukan resolve DNS
+  // sendiri setelah page.route's route.continue(). Pemeriksaan DNS di
+  // page.route hanyalah pre-check, BUKAN pinning: browser masih bisa
+  // terhubung ke alamat lain karena TOCTOU / DNS rebinding. Karena
+  // tujuan koneksi aktual tidak dapat dijamin, render gagal tertutup
+  // di sini. Fast mode (fetchWithSSRF) melakukan DNS pinning sungguhan
+  // dan tetap tersedia.
+  void urlStr;
+  void signal;
+  throw new Error(
+    "RENDER_UNSAFE: Mode render tidak dapat menjamin tujuan koneksi; gunakan mode fast.",
+  );
 }
 
 async function attemptFetch(
@@ -659,7 +620,10 @@ export async function resolveContent(
     };
   }
 
-  if (quotaUserId !== undefined) await reserveRead(quotaUserId);
+  if (quotaUserId !== undefined) {
+    await reserveRead(quotaUserId);
+    await reserveDomainRead(quotaUserId, parsedUrl.hostname);
+  }
   let outcome = await attemptFetch(url, requestedMode, signal, allowPrivate);
 
   // JS shell di fast → coba render satu kali bila diizinkan.
@@ -691,15 +655,19 @@ export async function resolveContent(
         }
       } catch (err) {
         if (err instanceof AbortError || err instanceof ScrapeLimitError) throw err;
-        logger.warn(
-          {
-            url,
-            errName: err instanceof Error ? err.name : "unknown",
-            errMessage:
-              err instanceof Error ? err.message.slice(0, 200) : "",
-          },
-          "web_scrape render fallback failed",
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        // RENDER_UNSAFE adalah perilaku yang diharapkan (fail-closed);
+        // jangan log sebagai warning agar tidak banjir di log produksi.
+        if (!msg.includes("RENDER_UNSAFE")) {
+          logger.warn(
+            {
+              url,
+              errName: err instanceof Error ? err.name : "unknown",
+              errMessage: msg.slice(0, 200),
+            },
+            "web_scrape render fallback failed",
+          );
+        }
       }
     }
   }
@@ -768,6 +736,9 @@ function mapFetchError(err: unknown) {
   if (msg.includes("CONTENT_BLOCKED")) {
     return errorResult("CONTENT_BLOCKED", msg, undefined, MAX_RESULT_CHARS);
   }
+  if (msg.includes("RENDER_UNSAFE")) {
+    return errorResult("RENDER_UNSAFE", msg, undefined, MAX_RESULT_CHARS);
+  }
   if (msg.includes("INVALID_ARGS")) {
     return errorResult("INVALID_ARGS", msg, undefined, MAX_RESULT_CHARS);
   }
@@ -824,45 +795,164 @@ export function registerWebScrapeTool(): void {
         );
       }
 
-      // 4. Resolve content (cache → fetch → render fallback → cache write)
-      let outcome: AttemptOutcome;
+      // 4. Resolve content via webReader (single contract entry point).
+      //    Per-turn budget is taken from AsyncLocalStorage set by
+      //    coordinator.runTurn, shared with discovery fetches.
+      let result: WebReadResult;
       try {
-        outcome = await resolveContent(a.url, a.mode, signal, false, userId);
+        result = await readWebPage({
+          url: a.url,
+          mode: a.mode,
+          startChar: a.startChar,
+          maxChars: a.maxChars,
+          userId,
+          ...(signal ? { signal } : {}),
+        });
       } catch (err) {
         return mapFetchError(err);
       }
 
-      // 5. Paginasi (blocklist judul/konten sudah ditangani resolveContent)
-      const totalChars = outcome.text.length;
-      let nextStart: number | null = null;
-      let chunk = outcome.text;
-
-      if (a.startChar > 0 || a.maxChars < totalChars) {
-        chunk = outcome.text.slice(a.startChar, a.startChar + a.maxChars);
-        if (a.startChar + a.maxChars < totalChars) {
-          nextStart = a.startChar + a.maxChars;
-        }
+      if (result.status !== "ok") {
+        const message =
+          result.status === "budget_exhausted"
+            ? "Batas percobaan baca web untuk turn ini tercapai."
+            : result.errorCode ?? `Baca web gagal: ${result.status}`;
+        return errorResult(
+          result.errorCode ?? result.status.toUpperCase(),
+          message,
+          result.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: result.retryAfterSeconds }
+            : undefined,
+          MAX_RESULT_CHARS,
+        );
       }
 
+      // 5. Result sudah dipaginasi oleh webReader (startChar/maxChars).
+      const finalUrl = result.finalUrl ?? a.url;
       const displayTitle =
-        outcome.title || new URL(outcome.finalUrl).hostname;
-      const truncated = nextStart !== null;
-      const wrappedText = `<web_content source="${outcome.finalUrl}">\n${chunk}\n</web_content>`;
+        result.title || new URL(finalUrl).hostname;
+      const wrappedText = `<web_content source="${finalUrl}">\n${result.text}\n</web_content>`;
 
       return okResult(
         {
           title: displayTitle,
           url: a.url,
-          finalUrl: outcome.finalUrl,
+          finalUrl,
           text: wrappedText,
-          totalChars,
-          nextStart,
-          truncated,
-          limited: outcome.limited,
-          effectiveMode: outcome.effectiveMode,
+          totalChars: result.totalChars,
+          nextStart: result.nextStart,
+          truncated: result.truncated,
+          limited: result.limited,
+          effectiveMode: result.effectiveMode,
         },
         MAX_RESULT_CHARS,
       );
     },
   });
+}
+
+/**
+ * Phase 7 — implementasi bawaan untuk `webReader`. Dipanggil oleh
+ * `webReader.readWebPage` lewat dynamic import sehingga tidak ada siklus
+ * import statis. Wajib mendeklarasikan `enforcesDestinationPolicy: true`
+ * karena `resolveContent` mem-pin DNS per hop dan menolak privat.
+ */
+export function createBuiltinWebReader(): WebReader {
+  return {
+    name: "builtin",
+    enforcesDestinationPolicy: true,
+    async read(req: WebReadRequest): Promise<WebReadResult> {
+      const mapError = (
+        err: unknown,
+        req: WebReadRequest,
+      ): WebReadResult => {
+        const msg = err instanceof Error ? err.message : String(err);
+        let status: WebReadStatus = "error";
+        let errorCode = "FETCH_FAILED";
+        let retryAfterSeconds: number | undefined;
+        if (err instanceof ScrapeLimitError) {
+          status = "rate_limited";
+          errorCode = err.code;
+          retryAfterSeconds = err.retryAfterSeconds;
+        } else if (msg.includes("ABORTED")) {
+          status = "aborted";
+          errorCode = "ABORTED";
+        } else if (msg.includes("SSRF_BLOCKED")) {
+          status = "blocked";
+          errorCode = "SSRF_BLOCKED";
+        } else if (msg.includes("UNSUPPORTED_CONTENT_TYPE")) {
+          status = "unsupported";
+          errorCode = "UNSUPPORTED_CONTENT_TYPE";
+        } else if (msg.includes("TIMEOUT")) {
+          status = "timeout";
+          errorCode = "TIMEOUT";
+        } else if (msg.includes("CONTENT_UNAVAILABLE")) {
+          status = "unavailable";
+          errorCode = "CONTENT_UNAVAILABLE";
+        } else if (msg.includes("CONTENT_BLOCKED")) {
+          status = "blocked";
+          errorCode = "CONTENT_BLOCKED";
+        } else if (msg.includes("RENDER_UNSAFE")) {
+          status = "render_unsafe";
+          errorCode = "RENDER_UNSAFE";
+        } else if (msg.includes("TOO_MANY_REDIRECTS")) {
+          errorCode = "TOO_MANY_REDIRECTS";
+        } else if (msg.includes("INVALID_ARGS")) {
+          status = "invalid";
+          errorCode = "INVALID_ARGS";
+        }
+        return {
+          status,
+          provider: "builtin",
+          originalUrl: req.url,
+          finalUrl: null,
+          title: "",
+          text: "",
+          totalChars: 0,
+          nextStart: null,
+          truncated: false,
+          limited: true,
+          effectiveMode: (req.mode ?? "fast") as "fast" | "render",
+          errorCode,
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        };
+      };
+
+      try {
+        const outcome = await resolveContent(
+          req.url,
+          req.mode ?? "fast",
+          req.signal,
+          req.allowPrivate === true,
+          req.userId,
+        );
+        const totalChars = outcome.text.length;
+        const startChar = req.startChar ?? 0;
+        const maxChars = req.maxChars ?? totalChars;
+        let nextStart: number | null = null;
+        let chunk = outcome.text;
+        if (startChar > 0 || maxChars < totalChars) {
+          chunk = outcome.text.slice(startChar, startChar + maxChars);
+          if (startChar + maxChars < totalChars) {
+            nextStart = startChar + maxChars;
+          }
+        }
+        return {
+          status: "ok",
+          provider: "builtin",
+          originalUrl: req.url,
+          finalUrl: outcome.finalUrl,
+          title: outcome.title,
+          text: chunk,
+          totalChars,
+          nextStart,
+          truncated: nextStart !== null,
+          limited: outcome.limited,
+          effectiveMode: outcome.effectiveMode,
+        };
+      } catch (err) {
+        return mapError(err, req);
+      }
+    },
+  };
 }

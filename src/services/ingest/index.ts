@@ -9,6 +9,7 @@ import { extract } from "./extractors/index.js";
 import { chunkText } from "./chunker.js";
 import { chat } from "../llm/nvidiaClient.js";
 import { embedAndStoreChunks, EmbeddingError } from "./embedder.js";
+import { reconcileChunks } from "./chunkReconcile.js";
 
 const CONCURRENCY = 3;
 
@@ -214,47 +215,65 @@ export async function runIngestBody(
       if (ex.digest) doc.digest = ex.digest;
       if (summaryLine) doc.summaryLine = summaryLine;
 
-      let insertedChunks: Array<{ _id: Types.ObjectId; text: string }> = [];
+      const newTexts = text ? chunkText(text) : [];
+      const recon = await reconcileChunks({
+        fileId: doc._id,
+        ...(doc.projectId
+          ? { projectId: doc.projectId }
+          : doc.sessionId
+            ? { sessionId: doc.sessionId }
+            : {}),
+        newTexts,
+      });
 
-      if (text) {
-        const chunks = chunkText(text);
-        await ChunkModel.deleteMany({ fileId: doc._id });
-        if (chunks.length > 0) {
-          const inserted = await ChunkModel.insertMany(
-            chunks.map((t, i) => ({
-              fileId: doc._id,
-              sessionId: doc.sessionId,
-              idx: i,
-              text: t,
-            })),
-          );
-          insertedChunks = inserted.map((c) => ({
-            _id: c._id,
-            text: c.text,
-          }));
+      const stillExists = await FileDocModel.exists({ _id: doc._id });
+      if (!stillExists) {
+        logger.info(
+          { fileId },
+          "ingestion aborted: file deleted during chunk reconcile",
+        );
+        return;
+      }
 
-          const stillExists = await FileDocModel.exists({ _id: doc._id });
-          if (!stillExists) {
-            await ChunkModel.deleteMany({ fileId: doc._id });
-            logger.info(
-              { fileId },
-              "ingestion aborted: file deleted during chunk insert",
-            );
-            return;
-          }
-        }
+      const totalChunks = await ChunkModel.countDocuments({ fileId: doc._id });
+
+      let finalIndexStatus: FileIndexStatus;
+      if (doc.projectId || !env.EMBEDDING_ENABLED) {
+        finalIndexStatus = "disabled";
+      } else if (totalChunks === 0) {
+        finalIndexStatus = "disabled";
+      } else if (recon.chunksNeedingEmbed.length > 0) {
+        finalIndexStatus = "pending";
+      } else {
+        finalIndexStatus = "ready";
       }
 
       doc.status = "ready";
       doc.error = undefined;
-      doc.indexStatus = env.EMBEDDING_ENABLED ? "pending" : "disabled";
+      doc.indexStatus = finalIndexStatus;
       await doc.save();
-      logger.info({ fileId, kind: ex.kind, chars: text.length }, "ingested");
+      logger.info(
+        {
+          fileId,
+          kind: ex.kind,
+          chars: text.length,
+          chunks: totalChunks,
+          inserted: recon.inserted,
+          updated: recon.updated,
+          deleted: recon.deleted,
+          needingEmbed: recon.chunksNeedingEmbed.length,
+        },
+        "ingested",
+      );
 
-      if (embedInline && insertedChunks.length > 0 && env.EMBEDDING_ENABLED) {
+      if (
+        embedInline &&
+        finalIndexStatus === "pending" &&
+        recon.chunksNeedingEmbed.length > 0
+      ) {
         const embedPromise = runEmbeddingForFile(
           doc._id,
-          insertedChunks,
+          recon.chunksNeedingEmbed,
         ).finally(() => inflight.delete(embedPromise));
         inflight.add(embedPromise);
       }
@@ -316,6 +335,7 @@ export async function resumePendingEmbeddings(): Promise<void> {
   try {
     const candidates = await FileDocModel.find({
       status: "ready",
+      projectId: null,
       indexStatus: { $in: ["pending", "indexing"] },
     })
       .select({ _id: 1 })

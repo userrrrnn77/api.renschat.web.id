@@ -24,10 +24,18 @@ export interface IMessageSource {
   snippet: string;
 }
 
+export type IWebSourceStatus = "found" | "read" | "failed" | "cancelled";
+
 export interface IWebSource {
   id: string;
   title: string;
   url: string;
+  /** Phase 10A — URL asal sebelum redirect. */
+  originalUrl?: string;
+  /** Phase 10A — status baca; undefined = pesan lama (dianggap "read"). */
+  status?: IWebSourceStatus;
+  /** Phase 10A — mis. "brave", "builtin", "crawl4ai". */
+  provider?: string;
 }
 
 export interface IMessageLlm {
@@ -130,6 +138,14 @@ const webSourceSchema = new Schema<IWebSource>(
     id: { type: String, required: true },
     title: { type: String, required: true },
     url: { type: String, required: true },
+    // Phase 10A — optional agar pesan lama tetap lolos validasi.
+    originalUrl: { type: String, default: undefined },
+    status: {
+      type: String,
+      enum: ["found", "read", "failed", "cancelled"],
+      default: undefined,
+    },
+    provider: { type: String, default: undefined },
   },
   { _id: false },
 );

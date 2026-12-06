@@ -135,7 +135,17 @@ export class StreamingResponseSanitizer {
       const isPrefix = ALL_PREFIX_CANDIDATES.some(
         (cand) => cand.startsWith(lower) && lower.length < cand.length,
       );
-      if (isPrefix && !final) return out;
+      if (isPrefix) {
+        if (final) {
+          // End of stream with an incomplete tag prefix (e.g. "<tool_").
+          // A truncated tool-call attempt must not reach SSE or
+          // persistence. Drop the fragment; it is never a valid public
+          // character sequence here because the stream is over.
+          this.buf = "";
+          return out;
+        }
+        return out;
+      }
 
       out += "<";
       this.buf = this.buf.slice(1);

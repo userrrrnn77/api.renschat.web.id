@@ -61,12 +61,36 @@ export interface HarnessInput {
   generation?: GenerationPlan;
 }
 
+// Harus sinkron dengan `mapReasoning("nvidia", …)` di reasoningMap.ts:
+// nilai inilah yang benar-benar dikirim sebagai `reasoning_budget`, dan
+// `budget.outputBudget = maxTokens - REASONING_BUDGETS[effort]` adalah
+// headroom jawaban yang dijamin. Sebelumnya low=4096/medium=8192 di sini
+// vs 1024/4096 di reasoningMap → laporan headroom menyesatkan (over-
+// reserve) meski perilaku model ikut nilai reasoningMap.
 const REASONING_BUDGETS: Record<ReasoningEffort, number> = {
   off: 0,
-  low: 4096,
-  medium: 8192,
+  low: 1024,
+  medium: 4096,
   high: 16384,
 };
+
+/** Headroom minimum jawaban setelah reasoning budget. */
+const MIN_OUTPUT_HEADROOM = 2048;
+
+/**
+ * Pastikan `max_tokens` yang dikirim ke provider selalu menyisakan
+ * `MIN_OUTPUT_HEADROOM` untuk output ketika reasoning aktif. Berlaku
+ * untuk path yang memakai `env.REASONING_DEFAULT` (standard, media,
+ * harness_disabled); `highEffort` punya perhitungan sendiri yang lebih
+ * longgar dan tidak memakai helper ini.
+ */
+function withReasoningHeadroom(
+  baseMaxTokens: number,
+  effort: ReasoningEffort,
+): number {
+  if (effort === "off") return baseMaxTokens;
+  return Math.max(baseMaxTokens, REASONING_BUDGETS[effort] + MIN_OUTPUT_HEADROOM);
+}
 
 function withBudget(
   base: Omit<HarnessDecision, "budget">,
@@ -166,7 +190,10 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
       complexity: "standard",
       model: env.MODEL_MAIN,
       reasoning: env.REASONING_DEFAULT,
-      maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
+      maxTokens: withReasoningHeadroom(
+        maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
+        env.REASONING_DEFAULT,
+      ),
       reason: "harness_disabled",
     });
   }
@@ -214,7 +241,10 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
       complexity: "standard",
       model: env.MODEL_MAIN,
       reasoning: env.REASONING_DEFAULT,
-      maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
+      maxTokens: withReasoningHeadroom(
+        maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
+        env.REASONING_DEFAULT,
+      ),
       reason: "media_request",
     });
   }
@@ -278,7 +308,10 @@ export function classifyTurn(input: HarnessInput): HarnessDecision {
     complexity: "standard",
     model: env.MODEL_MAIN,
     reasoning: env.REASONING_DEFAULT,
-    maxTokens: maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
+    maxTokens: withReasoningHeadroom(
+      maxTokensWithMediaBudget(env.MAX_OUTPUT_TOKENS, input),
+      env.REASONING_DEFAULT,
+    ),
     reason: standardReason,
   });
 }

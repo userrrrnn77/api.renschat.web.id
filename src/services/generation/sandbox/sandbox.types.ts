@@ -13,7 +13,9 @@ export interface SandboxScriptInput {
   fps: number;
   duration: number;
   totalFrames: number;
-  /** Absolute path; di-mount ke /work di dalam container. */
+  /** Optional per-run byte budget untuk seluruh ruang tulis container. */
+  maxWorkdirBytes?: number;
+  /** Absolute path host; output container di-copy ke sini. */
   workdir: string;
 }
 

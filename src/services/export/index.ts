@@ -80,6 +80,7 @@ async function buildZip(scope: ExportScope): Promise<{
       .select({
         _id: 1,
         sessionId: 1,
+        projectId: 1,
         origin: 1,
         name: 1,
         mime: 1,
@@ -232,7 +233,8 @@ async function buildZip(scope: ExportScope): Promise<{
     JSON.stringify(
       files.map((f) => ({
         id: String(f._id),
-        sessionId: String(f.sessionId),
+        sessionId: f.sessionId ? String(f.sessionId) : null,
+        projectId: f.projectId ? String(f.projectId) : null,
         origin: f.origin,
         name: f.name,
         mime: f.mime,

@@ -51,6 +51,12 @@ export interface RunCommandContext {
   userId: Types.ObjectId;
   sessionId: Types.ObjectId;
   messageId: Types.ObjectId;
+  /**
+   * Phase 6F — turn abort signal. Diteruskan ke command context dan
+   * dipakai untuk menghentikan command yang sedang berjalan saat user
+   * membatalkan turn.
+   */
+  signal?: AbortSignal;
 }
 
 export interface RunCommandResult {
@@ -116,26 +122,65 @@ export async function runTerminalCommand(
       materializeFile: (fileId) => materializeFile(fileId, ctx, workdir),
       readFileText: (fileId) => readFileText(fileId, ctx),
       readFileBytes: (fileId) => readFileBytes(fileId, ctx),
+      ...(ctx.signal !== undefined ? { abortSignal: ctx.signal } : {}),
     };
 
+    // Phase 6F — drive the command with a single settle-once promise
+    // that races cmd.run() against timeout and abort. Using a shared
+    // `finish` also clears the timer and the abort listener exactly
+    // once, so the promise returned by cmd.run() being discarded by
+    // the timeout/abort path is not a leak (the command's own
+    // subprocess timeout will clean up its child).
     let timedOut = false;
-    const timeoutPromise = new Promise<TerminalCommandResult>((resolve) => {
-      const t = setTimeout(() => {
-        timedOut = true;
-        resolve({ ok: false, error: "TIMEOUT" });
-      }, cmd.timeoutMs);
-      t.unref?.();
-    });
+    let aborted = false;
 
-    const result = await Promise.race([
-      cmd.run(parsedArgs, termCtx),
-      timeoutPromise,
-    ]);
+    const result = await new Promise<TerminalCommandResult>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      function onAbort(): void {
+        aborted = true;
+        finish({ ok: false, error: "ABORTED" });
+      }
+
+      function finish(r: TerminalCommandResult): void {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        ctx.signal?.removeEventListener("abort", onAbort);
+        resolve(r);
+      }
+
+      timer = setTimeout(() => {
+        timedOut = true;
+        finish({ ok: false, error: "TIMEOUT" });
+      }, cmd.timeoutMs);
+      timer.unref?.();
+
+      if (ctx.signal) {
+        if (ctx.signal.aborted) {
+          onAbort();
+          return;
+        }
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      void cmd.run(parsedArgs, termCtx).then(
+        (r) => finish(r),
+        (err) =>
+          finish({
+            ok: false,
+            error: "COMMAND_ERROR",
+            data: err instanceof Error ? err.message : String(err),
+          }),
+      );
+    });
     const durationMs = Date.now() - startedAt;
 
     await recordRun(ctx, input, result.ok, result.exitCode, durationMs);
 
     if (timedOut) return { ok: false, error: "TIMEOUT" };
+    if (aborted) return { ok: false, error: "ABORTED" };
     if (!result.ok) {
       return {
         ok: false,
@@ -274,12 +319,34 @@ export interface SpawnResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /**
+   * Phase 6F — set when the corresponding stream was clipped at
+   * MAX_OUTPUT. Caller can surface this to the model so it doesn't
+   * assume completeness.
+   */
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  /** Phase 6F — process was killed (timeout or abort). */
+  killed?: boolean;
+  killReason?: "timeout" | "abort";
+}
+
+export interface SpawnOptions {
+  cwd: string;
+  timeoutMs: number;
+  /**
+   * Phase 6F — turn abort signal. When aborted, the process is killed
+   * via SIGKILL and the promise resolves with `killed: true,
+   * killReason: "abort"`. Optional for backward compatibility with
+   * callers that do not yet wire the turn signal.
+   */
+  signal?: AbortSignal;
 }
 
 export async function spawnBounded(
   bin: string,
   args: string[],
-  opts: { cwd: string; timeoutMs: number },
+  opts: SpawnOptions,
 ): Promise<SpawnResult> {
   const proc = Bun.spawn([bin, ...args], {
     cwd: opts.cwd,
@@ -289,29 +356,115 @@ export async function spawnBounded(
     stderr: "pipe",
   });
 
-  let killed = false;
-  const timer = setTimeout(() => {
-    killed = true;
+  let killReason: "timeout" | "abort" | undefined;
+  const kill = (reason: "timeout" | "abort"): void => {
+    if (killReason) return;
+    killReason = reason;
     try {
       proc.kill("SIGKILL");
     } catch {
       // ignore
     }
-  }, opts.timeoutMs);
+  };
+
+  const timer = setTimeout(() => kill("timeout"), opts.timeoutMs);
   timer.unref?.();
 
+  const onAbort = (): void => kill("abort");
+  if (opts.signal) {
+    if (opts.signal.aborted) kill("abort");
+    else opts.signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  // Phase 6F — read both streams CONCURRENTLY with waiting for exit.
+  // Reading after `await proc.exited` deadlocks when the child writes
+  // more than the OS pipe buffer (~64 KiB): the child blocks on write,
+  // we block on exit, nobody moves. Bounded read caps memory at
+  // MAX_OUTPUT per stream while still draining the pipe so the child
+  // never sees SIGPIPE.
+  const readBounded = async (
+    stream: ReadableStream<Uint8Array>,
+  ): Promise<{ text: string; truncated: boolean }> => {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let text = "";
+    let total = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        // Derive the local type from the reader itself. Bun/Node typings
+        // use ReadableStreamDefaultReadResult (value?: on done), while
+        // the DOM lib uses ReadableStreamReadResult (value required
+        // when !done). Both narrow identically after `if (chunk.done)
+        // break`, so deriving avoids a nominal mismatch across libs.
+        let chunk: Awaited<ReturnType<typeof reader.read>>;
+        try {
+          chunk = await reader.read();
+        } catch {
+          // Stream errors after SIGKILL are expected — treat as EOF.
+          break;
+        }
+        if (chunk.done) break;
+        const value = chunk.value;
+        if (!value || value.byteLength === 0) continue;
+        if (!truncated) {
+          const remaining = MAX_OUTPUT - total;
+          if (value.byteLength <= remaining) {
+            text += decoder.decode(value, { stream: true });
+            total += value.byteLength;
+          } else {
+            text += decoder.decode(value.subarray(0, remaining), {
+              stream: true,
+            });
+            total += remaining;
+            truncated = true;
+          }
+        }
+        // Beyond MAX_OUTPUT, keep draining without appending.
+      }
+      text += decoder.decode();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+    return { text, truncated };
+  };
+
+  const stdoutP = readBounded(proc.stdout);
+  const stderrP = readBounded(proc.stderr);
+
+  // Hard deadline: never block the caller forever even if SIGKILL does
+  // not stop the child (uninterruptible sleep, nested process, etc.).
+  const hardDeadlineMs = opts.timeoutMs + 5_000;
+  const hardTimer = setTimeout(() => {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }, hardDeadlineMs);
+  hardTimer.unref?.();
+
   try {
-    const exitCode = await proc.exited;
-    const stdoutBuf = await new Response(proc.stdout).arrayBuffer();
-    const stderrBuf = await new Response(proc.stderr).arrayBuffer();
-    const stdout = Buffer.from(stdoutBuf)
-      .toString("utf-8")
-      .slice(0, MAX_OUTPUT);
-    const stderr = Buffer.from(stderrBuf)
-      .toString("utf-8")
-      .slice(0, MAX_OUTPUT);
-    return { stdout, stderr, exitCode: killed ? -1 : exitCode };
+    const [exitCode, stdoutR, stderrR] = await Promise.all([
+      proc.exited,
+      stdoutP,
+      stderrP,
+    ]);
+    return {
+      stdout: stdoutR.text,
+      stderr: stderrR.text,
+      exitCode: killReason ? -1 : exitCode,
+      ...(stdoutR.truncated ? { stdoutTruncated: true } : {}),
+      ...(stderrR.truncated ? { stderrTruncated: true } : {}),
+      ...(killReason ? { killed: true, killReason } : {}),
+    };
   } finally {
     clearTimeout(timer);
+    clearTimeout(hardTimer);
+    if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
   }
 }

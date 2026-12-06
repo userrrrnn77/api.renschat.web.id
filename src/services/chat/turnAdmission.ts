@@ -15,17 +15,15 @@ interface TurnInput {
   deepThink?: boolean;
 }
 
-export async function admitTurn(
-  userId: Types.ObjectId,
-  sessionId: Types.ObjectId,
-  requestId: string,
-  input: TurnInput,
-  validate: () => Promise<void>,
-  detachable = false,
-) {
-  const key = [userId, sessionId, requestId.toLowerCase()].join(":");
-  // generation sudah melalui parsing schema Zod di HTTP boundary.
-  const fingerprint = createHash("sha256")
+/**
+ * Fingerprint idempotency untuk `admitTurn`. Murni dari input user mentah
+ * (text + attachmentIds) dan opsi yang dikirim client. TIDAK boleh
+ * memakai hasil inferensi apa pun (mis. tujuan file yang ditebak dari
+ * riwayat) — replay requestId yang sama wajib menghasilkan fingerprint
+ * yang sama.
+ */
+export function buildTurnFingerprint(input: TurnInput): string {
+  return createHash("sha256")
     .update(
       JSON.stringify([
         input.text,
@@ -36,6 +34,19 @@ export async function admitTurn(
       ]),
     )
     .digest("hex");
+}
+
+export async function admitTurn(
+  userId: Types.ObjectId,
+  sessionId: Types.ObjectId,
+  requestId: string,
+  input: TurnInput,
+  validate: () => Promise<void>,
+  detachable = false,
+) {
+  const key = [userId, sessionId, requestId.toLowerCase()].join(":");
+  // generation sudah melalui parsing schema Zod di HTTP boundary.
+  const fingerprint = buildTurnFingerprint(input);
 
   function replay(record: {
     fingerprint: string;

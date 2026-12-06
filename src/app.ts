@@ -15,6 +15,7 @@ import { AppError } from "./middleware/error.js";
 import indexRoutes from "./routes/index.js";
 import { internalRouter } from "./routes/internal.js";
 import { requestContext, traceIdOf } from "./middleware/requestContext.js";
+import { parseTrustProxy } from "./config/trustProxy.js";
 
 import path from "node:path";
 
@@ -22,6 +23,7 @@ export function buildApp(): express.Express {
   const app = express();
 
   app.disable("x-powered-by");
+  app.set("trust proxy", parseTrustProxy(env.TRUST_PROXY));
 
   app.use(
     helmet({

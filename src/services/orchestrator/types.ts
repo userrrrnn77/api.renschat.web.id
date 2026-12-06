@@ -67,6 +67,13 @@ export interface RunTurnInput {
   traceId?: string;
   /** Phase 14: explicit deep-research mode toggle. Default off. */
   deepResearch?: boolean;
+  /**
+   * Phase 13A — DeepDive: pecah pertanyaan jadi sub-pertanyaan dan
+   * jalankan pencarian susulan berbatas. Butuh `DEEP_DIVE_ENABLED`.
+   * Default off; bila `DEEP_DIVE_ENABLED=false`, `deepDive` diabaikan
+   * dan jalur quick search dipakai (bila `deepResearch` aktif).
+   */
+  deepDive?: boolean;
   deepThink?: boolean;
 }
 
@@ -84,6 +91,8 @@ export interface RunTurnResult {
   };
   /** Phase 14: report produced when deep-research mode is enabled. */
   deepResearch?: DeepResearchReport;
+  /** Phase 13A: report produced when DeepDive mode is enabled. */
+  deepDive?: import("./deepDive.js").DeepDiveReport;
   /** Phase 3: resolved web citations for the DeepSearch answer. */
   webSources?: IWebSource[];
 }

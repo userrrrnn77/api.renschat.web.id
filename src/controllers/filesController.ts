@@ -5,6 +5,7 @@ import { Types, type HydratedDocument } from "mongoose";
 import { fileTypeFromBuffer } from "file-type";
 import { FileDocModel, type IFileDoc } from "../models/FileDoc.js";
 import { SessionModel } from "../models/Session.js";
+import { ProjectModel } from "../models/Project.js";
 import { AppError } from "../middleware/error.js";
 import { getUserId } from "../middleware/auth.js";
 import { parseObjectIdParam as parseFileId } from "../utils/params.js";
@@ -155,6 +156,69 @@ function basicMimeCheck(name: string, mime: string): void {
   if (type.startsWith("video/") && suffix !== "ts") throw videoError();
 }
 
+const PROJECT_MEDIA_EXTS = new Set<string>([
+  ...VIDEO_EXTS,
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "avif",
+  "tif",
+  "tiff",
+  "svg",
+  "ico",
+  "heic",
+  "heif",
+  "raw",
+  "psd",
+  "ai",
+  "eps",
+]);
+
+function projectMediaError(): AppError {
+  return new AppError(
+    "UNSUPPORTED_MIME",
+    415,
+    "Project files cannot be images or videos",
+  );
+}
+
+function assertProjectSafeMime(name: string, mime: string): void {
+  const suffix = ext(name);
+  const type = mime.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (PROJECT_MEDIA_EXTS.has(suffix)) throw projectMediaError();
+  if (type.startsWith("image/") || type.startsWith("video/")) {
+    throw projectMediaError();
+  }
+}
+
+/**
+ * Deteksi SVG-as-text (root `<svg>` atau `<?xml…?><svg`) pada sampel byte.
+ * Mencegah false-positive dari dokumen teks biasa yang sekadar *menyebut*
+ * SVG di dalam kontennya.
+ */
+function detectSvgInSample(sample: Uint8Array): boolean {
+  try {
+    const head = new TextDecoder("utf-8", { fatal: false })
+      .decode(sample.slice(0, 8192))
+      .trimStart();
+    const lower = head.toLowerCase();
+    if (lower.startsWith("<svg")) return true;
+    if (lower.startsWith("<?xml")) {
+      const idx = lower.indexOf("?>");
+      if (idx >= 0) {
+        const after = lower.slice(idx + 2).trimStart();
+        if (after.startsWith("<svg")) return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 function looksLikeText(bytes: Uint8Array, partial: boolean): boolean {
   // Izinkan tab, newline, carriage return, dan form feed.
   if (bytes.some((b) => b < 32 && ![9, 10, 12, 13].includes(b))) {
@@ -262,18 +326,32 @@ function assertNotExpired(doc: { expired?: boolean; expiresAt?: Date }): void {
   }
 }
 
-const PresignBody = z.object({
-  sessionId: z.string().refine((v) => Types.ObjectId.isValid(v), {
-    message: "Invalid sessionId",
-  }),
-  name: z.string().min(1).max(200).trim(),
-  mime: z.string().min(1).max(120).trim(),
-  size: z.number().int().positive(),
-  sha256: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/i)
-    .optional(),
-});
+const PresignBody = z
+  .object({
+    sessionId: z
+      .string()
+      .refine((v) => Types.ObjectId.isValid(v), {
+        message: "Invalid sessionId",
+      })
+      .optional(),
+    projectId: z
+      .string()
+      .refine((v) => Types.ObjectId.isValid(v), {
+        message: "Invalid projectId",
+      })
+      .optional(),
+    name: z.string().min(1).max(200).trim(),
+    mime: z.string().min(1).max(120).trim(),
+    size: z.number().int().positive(),
+    sha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/i)
+      .optional(),
+  })
+  .refine(
+    (v) => (v.sessionId ? 1 : 0) + (v.projectId ? 1 : 0) === 1,
+    { message: "Provide exactly one of sessionId or projectId" },
+  );
 
 export async function presignUpload(
   req: Request,
@@ -282,11 +360,27 @@ export async function presignUpload(
   const body = PresignBody.parse(req.body);
   const userId = getUserId(res);
 
-  const session = await SessionModel.findOne({
-    _id: body.sessionId,
-    userId,
-  }).lean();
-  if (!session) throw AppError.notFound("Session not found");
+  let sessionId: Types.ObjectId | undefined;
+  let projectId: Types.ObjectId | undefined;
+
+  if (body.sessionId) {
+    const session = await SessionModel.findOne({
+      _id: body.sessionId,
+      userId,
+    }).lean();
+    if (!session) throw AppError.notFound("Session not found");
+    sessionId = session._id as Types.ObjectId;
+  } else {
+    const project = await ProjectModel.findOne({
+      _id: body.projectId,
+      userId,
+      archived: false,
+    })
+      .select({ _id: 1 })
+      .lean();
+    if (!project) throw AppError.notFound("Project not found or archived");
+    projectId = project._id as Types.ObjectId;
+  }
 
   const maxBytes = env.MAX_UPLOAD_MB * 1024 * 1024;
   if (body.size > maxBytes) {
@@ -298,6 +392,9 @@ export async function presignUpload(
   }
 
   basicMimeCheck(body.name, body.mime);
+  if (projectId) {
+    assertProjectSafeMime(body.name, body.mime);
+  }
 
   const prefix = pickPrefix(body.mime);
   const storage = getStorage();
@@ -315,7 +412,8 @@ export async function presignUpload(
 
     doc = (await FileDocModel.create({
       userId,
-      sessionId: session._id,
+      ...(sessionId ? { sessionId } : {}),
+      ...(projectId ? { projectId } : {}),
       origin: "upload",
       name: body.name,
       mime: body.mime,
@@ -325,7 +423,11 @@ export async function presignUpload(
       parentFileId: null,
       storage: { driver: "r2", key: presigned.key },
       status: "pending",
-      indexStatus: env.EMBEDDING_ENABLED ? "pending" : "disabled",
+      indexStatus: projectId
+        ? "disabled"
+        : env.EMBEDDING_ENABLED
+          ? "pending"
+          : "disabled",
     })) as HydratedDocument<IFileDoc>;
 
     await createUploadReservation(doc._id, userId, body.size);
@@ -364,6 +466,38 @@ export async function completeUpload(
 
   const doc = await FileDocModel.findOne({ _id: id, userId });
   if (!doc) throw AppError.notFound();
+
+  // Cegah resurrection: parent (sesi/proyek) harus masih ada. Bila induk
+  // sudah dihapus, bersihkan FileDoc dan tolak — mencegah file "hidup" lagi
+  // di proyek/sesi yang sudah tiada sebelum sweep cleanup berjalan.
+  if (doc.projectId) {
+    const project = await ProjectModel.findOne({
+      _id: doc.projectId,
+      userId,
+    })
+      .select({ _id: 1, archived: 1 })
+      .lean();
+    if (!project) {
+      await deleteFileDoc({ _id: doc._id, userId }).catch(() => {});
+      throw AppError.notFound("Project no longer exists");
+    }
+    if (project.archived && doc.status === "pending") {
+      doc.status = "failed";
+      doc.error = "Project archived";
+      await doc.save().catch(() => {});
+      await releaseReservation(doc._id, "project_archived").catch(() => {});
+      throw AppError.conflict("Project is archived");
+    }
+  } else if (doc.sessionId) {
+    const sessionExists = await SessionModel.exists({
+      _id: doc.sessionId,
+      userId,
+    });
+    if (!sessionExists) {
+      await deleteFileDoc({ _id: doc._id, userId }).catch(() => {});
+      throw AppError.notFound("Session no longer exists");
+    }
+  }
 
   if (doc.status !== "pending") {
     if (doc.status === "failed") {
@@ -455,7 +589,23 @@ export async function completeUpload(
 
   try {
     basicMimeCheck(doc.name, doc.mime);
+    if (doc.projectId) {
+      assertProjectSafeMime(doc.name, doc.mime);
+    }
     classification = await classifyUpload(digest.sample, doc.name, digest.size);
+    if (doc.projectId) {
+      // Tolak media tersamar setelah klasifikasi byte: raster/video yang
+      // di-rename, atau SVG teks yang menyamar sebagai ekstensi text.
+      if (
+        classification.mime.startsWith("image/") ||
+        classification.mime.startsWith("video/")
+      ) {
+        throw projectMediaError();
+      }
+      if (detectSvgInSample(digest.sample)) {
+        throw projectMediaError();
+      }
+    }
   } catch (err) {
     if (err instanceof AppError) {
       return fail(err.code, err.status, err.message, true);
@@ -483,7 +633,9 @@ export async function completeUpload(
     doc.status = classification.ingest ? "processing" : "ready";
     doc.error = undefined;
     doc.indexStatus =
-      classification.ingest && env.EMBEDDING_ENABLED ? "pending" : "disabled";
+      classification.ingest && !doc.projectId && env.EMBEDDING_ENABLED
+        ? "pending"
+        : "disabled";
     await doc.save();
   } catch (err) {
     if (acquired) {

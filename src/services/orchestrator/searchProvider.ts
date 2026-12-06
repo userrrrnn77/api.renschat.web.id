@@ -6,6 +6,8 @@ export interface SearchCandidate {
   title: string;
   url: string;
   snippet?: string;
+  /** Phase 12 — relevance score assigned during discovery ranking. */
+  score?: number;
 }
 
 export interface SearchOptions {
@@ -131,17 +133,48 @@ export interface DedupeResult {
   duplicates: number;
 }
 
-export function dedupeCandidates(candidates: SearchCandidate[]): DedupeResult {
-  const seen = new Set<string>();
+const CONTENT_DEDUPE_MIN_TITLE_LENGTH = 8;
+
+function normalizeTitleForDedupe(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.toLowerCase().replace(/\s+/g, " ").trim();
+  return cleaned.length >= CONTENT_DEDUPE_MIN_TITLE_LENGTH ? cleaned : null;
+}
+
+export interface DedupeOptions {
+  /**
+   * Phase 12 — juga dedupe berdasarkan judul ternormalisasi. Dua
+   * kandidat dengan judul sama (>= 8 karakter) tetapi URL berbeda
+   * dianggap duplikat konten — kasus umum untuk sindikasi berita.
+   */
+  contentAware?: boolean;
+}
+
+export function dedupeCandidates(
+  candidates: SearchCandidate[],
+  opts: DedupeOptions = {},
+): DedupeResult {
+  const seenUrl = new Set<string>();
+  const seenContent = new Set<string>();
   const kept: SearchCandidate[] = [];
   let duplicates = 0;
   for (const c of candidates) {
-    const key = normalizeUrlForDedupe(c.url);
-    if (seen.has(key)) {
+    const urlKey = normalizeUrlForDedupe(c.url);
+    if (seenUrl.has(urlKey)) {
       duplicates += 1;
       continue;
     }
-    seen.add(key);
+    seenUrl.add(urlKey);
+    if (opts.contentAware) {
+      const titleKey = normalizeTitleForDedupe(c.title);
+      if (titleKey) {
+        if (seenContent.has(titleKey)) {
+          duplicates += 1;
+          continue;
+        }
+        seenContent.add(titleKey);
+      }
+    }
     kept.push(c);
   }
   return { kept, duplicates };

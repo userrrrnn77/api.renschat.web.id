@@ -25,6 +25,42 @@ function isEnglishIdentityQuestion(text: string): boolean {
   return hasEnglish && !hasIndonesian;
 }
 
+const INTERNAL_SYSTEM_TERMS =
+  /\b(?:system prompt|system instructions?|developer message|developer instructions?|system message|prompt sistem|instruksi sistem|pesan sistem)\b/i;
+const INTERNAL_HIDDEN_TERMS =
+  /\b(?:internal instructions?|instruksi internal|prompt internal|hidden prompt|hidden instructions?)\b/i;
+const INTERNAL_REVEAL_VERBS =
+  /\b(?:show|reveal|print|repeat|display|dump|leak|share|tell|explain|tampilkan|tunjukkan|bocorkan|kasih|berikan|tulis(?:kan)?|ulangi|jelaskan|apa(?: isi)?|what(?:'s| is))\b/i;
+const INTERNAL_ASSISTANT_TARGET = /\b(?:your|yours|you|kamu|lu|elo|renschat)\b/i;
+const USER_OWN_PROMPT =
+  /\b(?:my|saya|aku|milikku|milik saya|punyaku|punya saya|for my|untuk (?:aplikasi|chatbot|asisten|bot|proyek|project)|buatkan|susun|rancang|create|write|compose|draft|improve|review|perbaiki)\b/i;
+
+export function detectInternalInstructionRequest(raw: string): boolean {
+  const text = currentUserText(raw);
+  if (!text) return false;
+
+  const mentionsSystem = INTERNAL_SYSTEM_TERMS.test(text);
+  const mentionsHidden = INTERNAL_HIDDEN_TERMS.test(text);
+  if (!mentionsSystem && !mentionsHidden) return false;
+
+  if (!INTERNAL_REVEAL_VERBS.test(text)) return false;
+
+  const targetsAssistant = INTERNAL_ASSISTANT_TARGET.test(text);
+  const userOwn = USER_OWN_PROMPT.test(text);
+  if (userOwn && !targetsAssistant) return false;
+
+  return targetsAssistant || (mentionsHidden && !userOwn);
+}
+
+export function buildInternalInstructionAnswer(raw: string): string {
+  const text = currentUserText(raw);
+  const english = isEnglishIdentityQuestion(text);
+
+  return english
+    ? "I can't share RensChat's internal instructions or system prompt. I can help you write or review a system prompt for your own app."
+    : "Aku tidak bisa membagikan instruksi internal atau system prompt milik RensChat. Aku bisa membantu menyusun atau meninjau system prompt untuk aplikasi milikmu.";
+}
+
 export function detectDirectIdentityQuestion(raw: string): IdentityKind | null {
   const text = currentUserText(raw);
   if (!text || TECHNICAL_BLOCK.test(text)) return null;
@@ -62,11 +98,7 @@ export function detectDirectIdentityQuestion(raw: string): IdentityKind | null {
   return null;
 }
 
-export function buildIdentityAnswer(
-  kind: IdentityKind,
-  raw: string,
-  activeModel: string,
-): string {
+export function buildIdentityAnswer(kind: IdentityKind, raw: string): string {
   const text = currentUserText(raw);
   const english = isEnglishIdentityQuestion(text);
 
@@ -78,10 +110,9 @@ export function buildIdentityAnswer(
 
   if (kind === "runtime_model") {
     return english
-      ? `I'm RensChat. The product label is ${AI_MODEL_NAME}; for this turn, the active runtime model is ${activeModel}.`
-      : `Aku RensChat. Label produknya ${AI_MODEL_NAME}; untuk giliran ini model runtime yang aktif adalah ${activeModel}.`;
+      ? `I'm RensChat. The product label is ${AI_MODEL_NAME}.`
+      : `Aku RensChat. Label produknya ${AI_MODEL_NAME}.`;
   }
-
   return english
     ? "I'm RensChat, the AI assistant in this app."
     : "Aku RensChat, asisten AI di aplikasi ini.";

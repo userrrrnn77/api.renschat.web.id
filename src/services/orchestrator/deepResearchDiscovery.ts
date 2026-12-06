@@ -1,12 +1,13 @@
 import { env } from "../../config/env.js";
 import { logger } from "../../config/logger.js";
-import { resolveContent } from "../tools/webScrape.js";
+import { readWebPage } from "../tools/webReader.js";
 import type { RetrievedChunk } from "../rag/types.js";
 import {
   dedupeCandidates,
   type SearchCandidate,
   type SearchProvider,
 } from "./searchProvider.js";
+import { scoreAndSort } from "./candidateRank.js";
 import type { DeepResearchSource } from "./deepResearch.js";
 
 export interface DiscoveryBudget {
@@ -25,6 +26,8 @@ export interface DiscoveryInput {
   signal: AbortSignal;
   /** Test-only: allow private-IP targets. Ignored in production. */
   allowPrivatePages?: boolean;
+  /** Caller's user id, forwarded to webReader for per-user/domain limits. */
+  userId?: string;
 }
 
 export interface DiscoveredSource extends DeepResearchSource {
@@ -97,6 +100,7 @@ function buildDiscoveredSources(
   turnSignal: AbortSignal,
   evidence: Map<string, EvidenceMeta>,
   allowPrivatePages: boolean,
+  userId: string | undefined,
 ): DiscoveredSource[] {
   return candidates.map((candidate, idx) => {
     const id = buildEvidenceId(idx);
@@ -107,21 +111,32 @@ function buildDiscoveredSources(
       fetch: async (signal: AbortSignal) => {
         const combined = AbortSignal.any([signal, turnSignal]);
         if (combined.aborted) throw new Error("ABORTED");
-        const outcome = await resolveContent(
-          candidate.url,
-          "fast",
-          combined,
-          allowPrivatePages,
-        );
+        // Phase 7 — fetch lewat webReader agar per-turn budget (dipakai
+        // bersama web_scrape) dan batas per-user/domain berlaku. Search
+        // provider tetap metadata-only: discovery tidak membuka koneksi
+        // sendiri, semua I/O dipusatkan di sini.
+        const result = await readWebPage({
+          url: candidate.url,
+          mode: "fast",
+          signal: combined,
+          ...(userId ? { userId } : {}),
+          ...(allowPrivatePages ? { allowPrivate: true } : {}),
+        });
+        if (result.status !== "ok") {
+          throw new Error(
+            result.errorCode ?? result.status.toUpperCase(),
+          );
+        }
+        const finalUrl = result.finalUrl ?? candidate.url;
         evidence.set(id, {
           candidate,
-          finalUrl: outcome.finalUrl,
-          title: outcome.title || safeHostname(outcome.finalUrl),
-          limited: outcome.limited,
+          finalUrl,
+          title: result.title || safeHostname(finalUrl),
+          limited: result.limited,
         });
         const chunk: RetrievedChunk = {
           chunkId: `${id}:0`,
-          text: outcome.text,
+          text: result.text,
         } as RetrievedChunk;
         return [chunk];
       },
@@ -177,6 +192,7 @@ export async function discoverDeepResearchSources(
         input.signal,
         evidence,
         allowPrivatePages,
+        input.userId,
       ),
       evidence,
       unavailable: kept.length === 0,
@@ -242,14 +258,19 @@ export async function discoverDeepResearchSources(
     };
   }
 
-  const { kept, duplicates } = dedupeCandidates(raw);
-  const capped = kept.slice(0, budget.maxPages);
+  // Phase 12 — content-aware dedupe (judul sama di URL berbeda dianggap
+  // duplikat konten) + relevance ranking (primary source, tahun, kata,
+  // tipe pertanyaan). Setelah sorted, ID `w1..wN` mengikuti urutan skor.
+  const { kept, duplicates } = dedupeCandidates(raw, { contentAware: true });
+  const ranked = scoreAndSort(kept, query);
+  const capped = ranked.slice(0, budget.maxPages);
   return {
     sources: buildDiscoveredSources(
       capped,
       input.signal,
       evidence,
       allowPrivatePages,
+      input.userId,
     ),
     evidence,
     unavailable: capped.length === 0,

@@ -21,6 +21,7 @@ export const logger = pino({
       "GOOGLE_CLIENT_SECRET",
       "KOFI_VERIFICATION_TOKEN",
       "METRICS_TOKEN",
+      "ADMIN_FLAGS_TOKEN",
       "CRON_SECRET",
       "MONGODB_URI",
       "REDIS_URL",

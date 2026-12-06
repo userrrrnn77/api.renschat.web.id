@@ -1,6 +1,7 @@
 // src/services/orchestrator/deepResearch.ts
 import { logger } from "../../config/logger.js";
 import type { RetrievedChunk } from "../rag/types.js";
+import { passageSupportsClaim } from "./claimMatch.js";
 
 export interface DeepResearchSource {
   id: string;
@@ -160,20 +161,11 @@ export async function runParallelSources(
   return results.filter((r): r is DeepResearchSourceResult => Boolean(r));
 }
 
-function tokenOverlap(haystack: string, needle: string): number {
-  const h = haystack.toLowerCase();
-  const tokens = needle
-    .toLowerCase()
-    .split(/\W+/)
-    .filter((t) => t.length >= 4);
-  if (tokens.length === 0) return 0;
-  return tokens.filter((t) => h.includes(t)).length;
-}
-
 /**
- * Verifies claims against the evidence collected from successful sources.
- * A claim without a matching citation is marked unsupported but kept, so the
- * synthesis step can surface the gap rather than silently drop it.
+ * Phase 12 — verify each claim against the cited passages using the
+ * claim-aware matcher: tahun, angka, satuan, negasi, lalu overlap kata.
+ * Klaim yang tidak punya sitasi pendukung tetap ditandai `supported=false`
+ * (tidak dihapus) agar synthesis bisa menyebutkan keterbatasannya.
  */
 export async function verifyClaims(
   claims: DeepResearchClaim[],
@@ -188,13 +180,8 @@ export async function verifyClaims(
       const hit = byId.get(id);
       if (hit) cited.push(hit);
     }
-    const tokens = c.claim
-      .toLowerCase()
-      .split(/\W+/)
-      .filter((t) => t.length >= 4);
-    const required = Math.max(1, Math.ceil(tokens.length / 2));
     const supported = cited.some(
-      (p) => tokenOverlap(p.text, c.claim) >= required,
+      (p) => passageSupportsClaim(c.claim, p.text).supported,
     );
     return {
       claim: c.claim,

@@ -1,0 +1,6 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv-bu/bin/python",
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/.venv-bu/lib/python3.12/site-packages"
+  ]
+}

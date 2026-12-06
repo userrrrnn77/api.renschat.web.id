@@ -268,6 +268,7 @@ export async function runPythonVideoJob(
             duration,
             totalFrames,
             workdir,
+            maxWorkdirBytes: env.SANDBOX_MAX_WORK_BYTES,
           },
           ctx.signal,
         ),

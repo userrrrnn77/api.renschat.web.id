@@ -1,0 +1,191 @@
+{
+  "mode": "fixture",
+  "phase": "7",
+  "generatedAt": "2026-12-05T19:07:34.196Z",
+  "environment": {
+    "userMax": 2,
+    "globalMax": 3,
+    "ttlMs": 90000,
+    "heartbeatMs": 15000,
+    "redisReady": false,
+    "processCount": 1,
+    "provider": "fixture"
+  },
+  "notes": [
+    "Fixture baseline: no provider calls, no retrieval, no sandbox.",
+    "Live mode required for real TTFT / retrieval p95 / sandbox disk; see docs.",
+    "VPS numbers pending until measured on real hardware."
+  ],
+  "reports": [
+    {
+      "scenarioId": "s1-light-chat",
+      "label": "Chat ringan",
+      "mode": "fixture",
+      "startedAtMs": 1796497654029,
+      "finishedAtMs": 1796497654070,
+      "users": 1,
+      "turnsPerUser": 1,
+      "totalTurns": 1,
+      "summary": {
+        "accepted": 1,
+        "rejected": 0,
+        "userRejections": 0,
+        "globalRejections": 0,
+        "peakGlobal": 1,
+        "peakPerUser": {
+          "phase7-user-s1-light-chat-0": 1
+        },
+        "ttft": {
+          "p50": 1,
+          "p95": 1,
+          "samples": 1
+        },
+        "duration": {
+          "p50": 41,
+          "p95": 41,
+          "samples": 1
+        },
+        "rssBefore": 90214400,
+        "rssAfter": 96460800,
+        "rssPeak": 96198656
+      },
+      "expected": {
+        "accepted": 1,
+        "rejected": 0
+      },
+      "notes": [
+        "Fixture mode measures slot mechanics and reservation latency (TTFT proxy).",
+        "Live mode is required for real TTFT, retrieval p95, and sandbox disk usage."
+      ]
+    },
+    {
+      "scenarioId": "s2-large-document",
+      "label": "Chat dengan dokumen besar",
+      "mode": "fixture",
+      "startedAtMs": 1796497654071,
+      "finishedAtMs": 1796497654113,
+      "users": 1,
+      "turnsPerUser": 1,
+      "totalTurns": 1,
+      "summary": {
+        "accepted": 1,
+        "rejected": 0,
+        "userRejections": 0,
+        "globalRejections": 0,
+        "peakGlobal": 1,
+        "peakPerUser": {
+          "phase7-user-s2-large-document-0": 1
+        },
+        "ttft": {
+          "p50": 0,
+          "p95": 0,
+          "samples": 1
+        },
+        "duration": {
+          "p50": 42,
+          "p95": 42,
+          "samples": 1
+        },
+        "rssBefore": 96460800,
+        "rssAfter": 97382400,
+        "rssPeak": 97382400
+      },
+      "expected": {
+        "accepted": 1,
+        "rejected": 0
+      },
+      "notes": [
+        "Fixture mode measures slot mechanics and reservation latency (TTFT proxy).",
+        "Live mode is required for real TTFT, retrieval p95, and sandbox disk usage.",
+        "Fixture mode tidak menjalankan retrieval; p95 retrieval hanya terukur di live mode."
+      ]
+    },
+    {
+      "scenarioId": "s3-concurrent-saturated",
+      "label": "Turn bersamaan sampai slot penuh",
+      "mode": "fixture",
+      "startedAtMs": 1796497654113,
+      "finishedAtMs": 1796497654156,
+      "users": 2,
+      "turnsPerUser": 2,
+      "totalTurns": 4,
+      "summary": {
+        "accepted": 3,
+        "rejected": 1,
+        "userRejections": 0,
+        "globalRejections": 1,
+        "peakGlobal": 3,
+        "peakPerUser": {
+          "phase7-user-s3-concurrent-saturated-0": 2,
+          "phase7-user-s3-concurrent-saturated-1": 1
+        },
+        "ttft": {
+          "p50": 1,
+          "p95": 1,
+          "samples": 3
+        },
+        "duration": {
+          "p50": 43,
+          "p95": 43,
+          "samples": 3
+        },
+        "rssBefore": 97382400,
+        "rssAfter": 99262464,
+        "rssPeak": 99262464
+      },
+      "expected": {
+        "accepted": 3,
+        "rejected": 1
+      },
+      "notes": [
+        "Fixture mode measures slot mechanics and reservation latency (TTFT proxy).",
+        "Live mode is required for real TTFT, retrieval p95, and sandbox disk usage.",
+        "Expected counts bergantung pada TURN_SLOT_USER_MAX / TURN_SLOT_GLOBAL_MAX saat runtime."
+      ]
+    },
+    {
+      "scenarioId": "s4-mixed-media",
+      "label": "Campuran chat + satu job media",
+      "mode": "fixture",
+      "startedAtMs": 1796497654156,
+      "finishedAtMs": 1796497654196,
+      "users": 2,
+      "turnsPerUser": 2,
+      "totalTurns": 4,
+      "summary": {
+        "accepted": 3,
+        "rejected": 1,
+        "userRejections": 0,
+        "globalRejections": 1,
+        "peakGlobal": 3,
+        "peakPerUser": {
+          "phase7-user-s4-mixed-media-0": 2,
+          "phase7-user-s4-mixed-media-1": 1
+        },
+        "ttft": {
+          "p50": 0,
+          "p95": 0,
+          "samples": 3
+        },
+        "duration": {
+          "p50": 40,
+          "p95": 40,
+          "samples": 3
+        },
+        "rssBefore": 99262464,
+        "rssAfter": 99262464,
+        "rssPeak": 99262464
+      },
+      "expected": {
+        "accepted": 3,
+        "rejected": 1
+      },
+      "notes": [
+        "Fixture mode measures slot mechanics and reservation latency (TTFT proxy).",
+        "Live mode is required for real TTFT, retrieval p95, and sandbox disk usage.",
+        "Fixture mode tidak memanggil media tool; hanya memverifikasi mekanik slot.",
+        "Double credit dari retry belum diukur; butuh provider nyata."
+      ]
+    }
+  ]
+}

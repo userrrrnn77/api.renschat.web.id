@@ -33,6 +33,7 @@ async function runSlot(): Promise<void> {
   while (!stopped) {
     const claimed = await claimNextFile(EMBED_LEASE, {
       status: "ready",
+      projectId: null,
       indexStatus: { $in: ["pending", "indexing"] },
     }).catch((err: unknown) => {
       logger.error({ err }, "embed claim failed");

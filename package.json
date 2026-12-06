@@ -46,7 +46,38 @@
     "test:phase3-baseline": "bun test tests/eval/phase3",
     "eval:phase4:offline": "bun test tests/eval/phase4",
     "test:phase4-baseline": "bun test tests/eval/phase4",
-    "test:phase14-webscrape": "bun test tests/eval/phase14"
+    "test:phase14-webscrape": "bun test tests/eval/phase14",
+    "test:crawl4ai": "bun test tests/unit/crawl4aiReader.test.ts",
+    "test:firecrawl": "bun test tests/unit/firecrawlReader.test.ts",
+    "test:phase10a": "bun test tests/unit/phase10a",
+    "test:phase12": "bun test tests/unit/phase12",
+    "test:phase13a": "bun test tests/unit/phase13a",
+    "test:phase14a": "bun test tests/unit/phase14a",
+    "test:phase15a": "bun test tests/unit/phase15a",
+    "test:phase16": "bun test tests/unit/phase16",
+    "test:phase17": "bun test tests/unit/phase17",
+    "smoke:browser-use": "bun --env-file=.env scripts/browserUseSmoke.ts",
+    "eval:phase11a:offline": "bun test tests/eval/phase11a",
+    "eval:phase11a:smoke": "bun --env-file=.env scripts/phase11aSmoke.ts",
+    "eval:phase12:offline": "bun test tests/eval/phase12",
+    "smoke:crawl4ai": "bun --env-file=.env scripts/crawl4aiSmoke.ts",
+    "smoke:stagehand": "bun --env-file=.env scripts/stagehandSmoke.ts",
+    "eval:phase6a:offline": "bun test tests/eval/mandatory.eval.test.ts tests/eval/rag.eval.test.ts",
+    "eval:phase6a:live": "bun --env-file=.env scripts/evalMandatoryLive.ts",
+    "test:phase6a-baseline": "bun test tests/eval/mandatory.eval.test.ts tests/eval/rag.eval.test.ts",
+    "test:phase6b-ingest": "bun test tests/unit/ingest",
+    "test:phase6b-eval": "bun test tests/eval/phase6b tests/eval/mandatory.eval.test.ts tests/eval/rag.eval.test.ts",
+    "migrate:chunk-idx-unique": "bun run scripts/migrate-chunk-idx-unique.ts",
+    "eval:phase6c:offline": "bun test tests/unit/rag tests/eval/phase6c",
+    "eval:phase6c:live": "bun --env-file=.env scripts/evalPhase6cBaseline.ts",
+    "test:phase6c-baseline": "bun test tests/eval/phase6c",
+    "eval:phase6d:offline": "bun test tests/unit/phase6d tests/eval/mandatory.eval.test.ts",
+    "test:phase6d-context": "bun test tests/unit/phase6d",
+    "test:phase6e": "bun test tests/unit/phase6e",
+    "test:phase6f": "bun test tests/unit/phase6f",
+    "test:phase7": "bun test tests/unit/phase7",
+    "eval:phase7:fixture": "bun run scripts/phase7LoadTest.ts --mode=fixture --out ops/eval/phase7-fixture-baseline.json",
+    "eval:phase7:live": "bun run scripts/phase7LoadTest.ts --mode=live"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
@@ -62,6 +93,7 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@browserbasehq/stagehand": "4.4.0",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "exceljs": "^4.4.0",
@@ -89,6 +121,6 @@
     "unpdf": "^2.1.0",
     "xlsx": "https://cdn.sheetjs.com/xlsx-latest/xlsx-latest.tgz",
     "xml-js": "^1.6.11",
-    "zod": "^4.6.7"
+    "zod": "4.4.3"
   }
 }

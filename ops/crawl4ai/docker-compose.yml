@@ -1,0 +1,18 @@
+services:
+  crawl4ai:
+    # Versi dipilih: 0.9.5 (secure-by-default sejak 0.9.0; auth wajib
+    # kecuali GET /health). Jangan turun ke <0.8.7.
+    image: unclecode/crawl4ai:0.9.5
+    shm_size: "1g"
+    ports:
+      - "127.0.0.1:11235:11235"
+    environment:
+      # Wajib diisi; jangan hardcode secret di file ini.
+      CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:?set CRAWL4AI_API_TOKEN}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11235/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s

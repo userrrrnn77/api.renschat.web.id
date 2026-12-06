@@ -24,10 +24,14 @@ import { buildToolDefinitions, getTool, listTools } from "../tools/index.js";
 import { createAspectResolver } from "../generation/mediaAspect.js";
 import { resolveGenerationPlan } from "../generation/plan.js";
 import { maybeSummarize } from "../chat/summarizer.js";
-import { checkSafety } from "../safety/guard.js";
+import {
+  buildSafetyContextFromHistory,
+  checkSafety,
+} from "../safety/guard.js";
 import { BlockEmitter } from "../chat/blockEmitter.js";
 import { waitForReady } from "../ingest/index.js";
 import { detectClarification } from "./clarification.js";
+import { detectFileTask } from "./fileTaskContinuity.js";
 import {
   createPending,
   ClarificationTimeoutError,
@@ -53,10 +57,15 @@ import { selectNotes } from "../chat/userMemory.js";
 import { reviewDocuments } from "./documentReview.js";
 import { comparisonPlan, compactEvidence } from "./comparison.js";
 import { retrieveRelevantChunks, shouldRetrieve } from "../rag/retriever.js";
+import {
+  mergeProjectEvidence,
+  retrieveProjectChunks,
+} from "../rag/projectRetriever.js";
 import { buildGroundedMessage, toSourcesPayload } from "../rag/generator.js";
 import type { RetrievedChunk, SourcePayload } from "../rag/types.js";
 import { embedTexts, EmbeddingError } from "../ingest/embedder.js";
 import { classifyTurn } from "../harness/harness.js";
+import { classifyRoute } from "./routeClassifier.js";
 import { runAgent } from "../chat/agentLoop.js";
 import {
   buildCacheKey,
@@ -88,7 +97,9 @@ import { isNewImageRequestPrompt } from "../chat/imageIntent.js";
 import { listCommandNames } from "../tools/terminal/registry.js";
 import {
   buildIdentityAnswer,
+  buildInternalInstructionAnswer,
   detectDirectIdentityQuestion,
+  detectInternalInstructionRequest,
 } from "../chat/identity.js";
 import { listNotes } from "../chat/memory.service.js";
 import { ProjectModel } from "../../models/Project.js";
@@ -103,9 +114,23 @@ import {
   createResearchPlan,
   ResearchProgressEmitter,
 } from "./researchProgress.js";
+import { runDeepDive } from "./deepDive.js";
+import { buildSynthesisPlan } from "./synthesis.js";
 import { getSearchProviderFromEnv } from "./searchProvider.js";
+import {
+  buildPublicWebSources,
+  type PublicWebSource,
+} from "./webSources.js";
+import {
+  createWebReadBudget,
+  withTurnReadBudget,
+} from "../tools/webReader.js";
 import { isFallbackEligible } from "../llm/errorClassify.js";
 import { getFlag } from "../flags/runtimeFlags.js";
+import {
+  reserveTokenQuota,
+  settleTokenQuota,
+} from "../quota/tokenQuota.service.js";
 
 const LEGAL: Record<Phase, Phase[]> = {
   IDLE: ["CLARIFYING", "RETRIEVING", "GENERATING", "DONE", "ABORTED", "ERROR"],
@@ -585,13 +610,30 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
     { traceId: trace.traceId, runId: trace.runId },
     { sessionId: trace.sessionId },
   );
+  // Phase 6 — reservasi atomik SEBELUM panggilan berbiaya mana pun.
+  // Idempoten terhadap runId (messageId). Jika gagal (limit), AppError
+  // propagasi ke route → HTTP 429 dengan code TOKEN_QUOTA_EXCEEDED.
+  const quotaReservation = await reserveTokenQuota({
+    userId: input.userId,
+    runId: input.messageId,
+  });
   try {
+    // Phase 7 — satu budget baca web per turn. Tool `web_scrape` dan
+    // discovery DeepSearch berbagi counter; percobaan melebihi
+    // `WEB_READ_MAX_ATTEMPTS_PER_TURN` mengembalikan `budget_exhausted`.
+    const readBudget = createWebReadBudget({
+      maxAttempts: env.WEB_READ_MAX_ATTEMPTS_PER_TURN,
+      allowRender: env.WEB_SCRAPE_RENDER_ENABLED,
+      userId: String(input.userId),
+    });
     const result = await recordTurn(calls, () =>
       withTrace(trace, () =>
-        executeTurn(input, (selected, cacheHit) => {
-          model = cacheHit ? undefined : selected;
-          cached = cacheHit;
-        }),
+        withTurnReadBudget(readBudget, () =>
+          executeTurn(input, (selected, cacheHit) => {
+            model = cacheHit ? undefined : selected;
+            cached = cacheHit;
+          }),
+        ),
       ),
     );
     status = result.status;
@@ -629,6 +671,19 @@ export async function runTurn(input: RunTurnInput): Promise<RunTurnResult> {
       logger.warn(
         { err, traceId: trace.traceId, runId: trace.runId },
         "turn usage ledger write failed",
+      );
+    });
+    // Phase 6 — settlement aktual tepat sekali. Idempoten terhadap
+    // runId (klaim `reserved → settled` + `appliedAt`). Usage "terlambat"
+    // tetap tertangkap karena `calls` (AsyncLocalStorage) sudah berisi
+    // semua pemanggilan `metered()` termasuk riset tambahan.
+    void settleTokenQuota({
+      reservation: quotaReservation,
+      summary: finalSummary,
+    }).catch((err: unknown) => {
+      logger.warn(
+        { err, traceId: trace.traceId, runId: trace.runId },
+        "token quota settlement failed",
       );
     });
     logger.info(
@@ -857,6 +912,16 @@ async function executeTurn(
   let deepResearchReport: DeepResearchReport | undefined;
   let webCitationIds: ReadonlySet<string> | undefined;
   let researchProgress: ResearchProgressEmitter | null = null;
+  // Phase 10A — sumber publik yang dibangun dari discovery + hasil riset,
+  // dipertahankan di scope `executeTurn` supaya bisa disimpan juga saat
+  // abort/cancel (turn berhenti sebelum agent loop).
+  let publicWebSources: PublicWebSource[] | undefined;
+  let discoveredForSources: Array<{
+    id: string;
+    url: string;
+    title?: string;
+    provider?: string;
+  }> = [];
 
   try {
     // ── Generation plan (§8): dihitung di server, bukan oleh model.
@@ -958,8 +1023,44 @@ async function executeTurn(
           .map((file) => String(file._id)),
       );
 
-      referenceImageIds = attachedIds.filter((id) => imageIds.has(id));
+       referenceImageIds = attachedIds.filter((id) => imageIds.has(id));
     }
+
+    const fileTaskDecision = detectFileTask({
+      text: earlyInstruction,
+      attachmentIds: attachmentIds.map(String),
+      files: files.map((f) => ({
+        _id: f._id,
+        name: f.name,
+        status: f.status,
+        origin: f.origin,
+        createdAt: f.createdAt,
+        mime: f.mime,
+      })),
+      history: history.map((m) => ({
+        role: m.role,
+        blocks: m.blocks,
+        attachmentIds: (m.attachmentIds ?? []).map(String),
+      })),
+    });
+
+    let effectiveAttachmentIds = attachmentIds.map(String);
+    let effectiveInstruction = earlyInstruction;
+    let pendingFileTaskQuestion: ClarificationQuestion | null = null;
+
+    if (fileTaskDecision.kind === "continue") {
+      effectiveAttachmentIds = fileTaskDecision.targetFileIds;
+      effectiveInstruction = fileTaskDecision.effectiveInstruction;
+    } else if (fileTaskDecision.kind === "clarify") {
+      pendingFileTaskQuestion = fileTaskDecision.question;
+    }
+
+    const effectiveFilesById = new Map(
+      files.map((f) => [String(f._id), f] as const),
+    );
+    referenceImageIds = effectiveAttachmentIds.filter((id) =>
+      Boolean(effectiveFilesById.get(id)?.mime.startsWith("image/")),
+    );
 
     const plan = resolveGenerationPlan(generation, referenceImageIds);
     const allowedToolNames = listTools()
@@ -970,7 +1071,20 @@ async function executeTurn(
       .map((tool) => tool.name);
 
     // ── Safety gate ─────────────────────────────────────────────────
-    const safetyResult = await checkSafety({ text, attachmentDigests });
+    // Phase 3 — feed the classifier a scoped slice of the active branch.
+    // `history` here is already user/session-scoped, chronologically
+    // ordered, and truncated by the controller for edit/regenerate
+    // before runTurn is called, so this matches exactly what generation
+    // will see. `buildSafetyContextFromHistory` drops tool/system rows
+    // and any empty text.
+    const safetyContext = buildSafetyContextFromHistory(
+      history.map((m) => ({ role: m.role, text: blocksToText(m.blocks) })),
+    );
+    const safetyResult = await checkSafety({
+      text: effectiveInstruction,
+      context: safetyContext,
+      attachmentDigests,
+    });
     if (!safetyResult.safe) {
       const refusal: Block = {
         type: "text",
@@ -991,9 +1105,9 @@ async function executeTurn(
       return { status: "done", blocks: [refusal] };
     }
 
-    // Saat user memakai Reply atau menempel teks, composer membungkus
+     // Saat user memakai Reply atau menempel teks, composer membungkus
     // konteks tersebut. Hanya instruksi user yang boleh memicu edit.
-    const instruction = earlyInstruction;
+    const instruction = effectiveInstruction;
 
     const normalized = instruction
       .toLowerCase()
@@ -1128,20 +1242,21 @@ async function executeTurn(
       return answer;
     };
 
-    // ── Clarification detection ─────────────────────────────────────
-    let augmentedText = text;
+   // ── Clarification detection ─────────────────────────────────────
+    let augmentedText = effectiveInstruction;
     // Phase 1 — deteksi permintaan gambar baru yang lebih ketat.
     // Kata "gambar" saja tidak cukup; harus ada niat membuat baru.
     const explicitMediaMode =
       plan.mode === "image" ||
       plan.mode === "video" ||
       (!pdfPlacement && isNewImageRequestPrompt(instruction));
-    const question =
+   const question =
       explicitMediaMode || pdfPlacement
         ? null
-        : detectClarification({
-            text,
-            attachmentIds,
+        : (pendingFileTaskQuestion ??
+          detectClarification({
+            text: effectiveInstruction,
+            attachmentIds: effectiveAttachmentIds,
             files: files.map((f) => ({
               _id: f._id,
               name: f.name,
@@ -1149,15 +1264,56 @@ async function executeTurn(
               origin: f.origin,
               createdAt: f.createdAt,
             })),
-            history: history.map((m) => ({ role: m.role, blocks: m.blocks })),
+            history: history.map((m) => ({
+              role: m.role,
+              blocks: m.blocks,
+              attachmentIds: (m.attachmentIds ?? []).map(String),
+            })),
             enabled: env.CLARIFICATION_ENABLED,
-          });
+          }));
 
     if (question) {
       try {
         // Keputusan retrieval dibuat setelah instruksi user dilengkapi.
-        const answer = await askClarification(question, "CLARIFYING");
-        augmentedText = `${text}\n\n[Klarifikasi user — "${question.question}": ${answer.join(", ")}]`;
+       const answer = await askClarification(question, "CLARIFYING");
+        augmentedText = `${effectiveInstruction}\n\n[Klarifikasi user — "${question.question}": ${answer.join(", ")}]`;
+
+        const answerText = answer.join(", ").trim();
+        if (answerText.length > 0) {
+          // Include the current-turn question and answer alongside the
+          // prior branch so the classifier judges the completed request
+          // rather than the answer in isolation.
+          const safetyAfterClarification = await checkSafety({
+            text: answerText,
+            context: [
+              ...safetyContext,
+              {
+                role: "clarification",
+                text: `Q: ${question.question}\nA: ${answer.join(", ")}`,
+              },
+            ],
+            attachmentDigests,
+          });
+          if (!safetyAfterClarification.safe) {
+            const refusal: Block = {
+              type: "text",
+              markdown:
+                "Maaf, aku tidak bisa membantu dengan permintaan itu. Silakan ajukan pertanyaan lain.",
+            };
+            emitter.emitAtomic(refusal);
+            await saveAssistantMessage(
+              input,
+              messageId,
+              sessionId,
+              userId,
+              [refusal],
+              "done",
+            );
+            finalStatus = "done";
+            transition("DONE");
+            return { status: "done", blocks: [refusal] };
+          }
+        }
       } catch (err) {
         if (err instanceof ClarificationTimeoutError) {
           emitter.emitAtomic({
@@ -1195,17 +1351,19 @@ async function executeTurn(
     }
 
     // ── Phase 9: retrieval decision (final) ─────────────────────────
-    const finalComplexity = classifyPromptComplexity({
+     const finalComplexity = classifyPromptComplexity({
       text: augmentedText,
-      attachmentIds,
+      attachmentIds: effectiveAttachmentIds,
     });
     const retrievalDecision = decideRetrieval({
       complexity: finalComplexity.category,
       files: files.map((f) => ({
         _id: f._id,
-        status: attachmentIds.includes(String(f._id)) ? "ready" : f.status,
+        status: effectiveAttachmentIds.includes(String(f._id))
+          ? "ready"
+          : f.status,
       })),
-      attachmentIds,
+      attachmentIds: effectiveAttachmentIds,
       enabled: env.RAG_ENABLED,
     });
 
@@ -1297,6 +1455,32 @@ async function executeTurn(
       }
     }
 
+    if (project) {
+      const projectChunks = await retrieveProjectChunks({
+        userId,
+        projectId: project._id,
+        question: augmentedText,
+        topK: env.RAG_TOP_K,
+        signal,
+      }).catch((err) => {
+        logger.warn(
+          { err, projectId: String(project._id) },
+          "project retrieval failed",
+        );
+        return [] as RetrievedChunk[];
+      });
+
+      if (projectChunks.length > 0) {
+        retrieved = mergeProjectEvidence(
+          retrieved,
+          projectChunks,
+          env.RAG_TOP_K,
+        );
+        savedSources = toSourcesPayload(retrieved);
+        sseSend("sources", { sources: savedSources });
+      }
+    }
+
     // ── Build context & Harness ─────────────────────────────────────
     const extraSystemMessages: ChatMessage[] =
       retrieved.length > 0 ? [buildGroundedMessage(retrieved)] : [];
@@ -1308,9 +1492,15 @@ async function executeTurn(
       });
     }
 
-    // ── Phase 14 Phase 2: DeepSearch discovery ─────────────────────
-    // Tidak dijalankan sama sekali saat `input.deepResearch` false/undefined.
-    if (input.deepResearch) {
+    // ── Phase 14 Phase 2: DeepSearch discovery (quick) — Phase 13A: DeepDive ──
+    // Baik `deepResearch` (quick, satu putaran) maupun `deepDive`
+    // (sub-pertanyaan + susulan berbatas) dianggap sebagai permintaan
+    // riset web. `deepDive` hanya aktif bila `DEEP_DIVE_ENABLED=true`
+    // dan caller tidak menyertakan `hooks.deepResearch.sources`
+    // (path hook Phase 1 tetap memakai quick search).
+    const wantsWebResearch =
+      input.deepResearch === true || input.deepDive === true;
+    if (wantsWebResearch) {
       if (!env.DEEP_SEARCH_ENABLED) {
         const plan = await createResearchPlan({
           sessionId: sessionId.toString(),
@@ -1380,7 +1570,83 @@ async function executeTurn(
         const provider = getSearchProviderFromEnv();
 
         try {
-          if (hookSources && hookSources.length > 0) {
+          if (
+            input.deepDive === true &&
+            env.DEEP_DIVE_ENABLED &&
+            !(hookSources && hookSources.length > 0)
+          ) {
+            // Phase 13A — DeepDive: dekomposisi + multi-putaran.
+            const dive = await runDeepDive({
+              query: hookQuery ?? augmentedText,
+              ...(explicitUrls.length > 0
+                ? { explicitUrls }
+                : {}),
+              provider,
+              signal: deepResearchSignal,
+              userId: String(userId),
+              onProgress: {
+                onSubQuestions: (sqs) => {
+                  researchProgress?.addSteps(
+                    sqs.map((sq) => ({
+                      stepId: `dive:subq:${sq.id}`,
+                      label:
+                        plan.locale === "en"
+                          ? `Sub-question: ${sq.text}`
+                          : `Subpertanyaan: ${sq.text}`,
+                      parentStepId: "search",
+                    })),
+                  );
+                },
+                onRoundStart: (r, q) => {
+                  researchProgress?.addSteps([
+                    {
+                      stepId: `dive:round:${r}`,
+                      label:
+                        plan.locale === "en"
+                          ? `Round ${r}: ${q}`
+                          : `Putaran ${r}: ${q}`,
+                      parentStepId: "search",
+                    },
+                  ]);
+                  researchProgress?.setStep(`dive:round:${r}`, "running");
+                },
+                onDiscoveredSources: (_r, sources) => {
+                  researchProgress?.addSteps(
+                    buildSourceReadSteps(sources, "read", plan.locale),
+                    2,
+                  );
+                  researchProgress?.setStep("read", "running");
+                },
+                onRead: (id, state) =>
+                  researchProgress?.setStep(`read:${id}`, state),
+                onRoundEnd: (info) => {
+                  researchProgress?.setStep(
+                    `dive:round:${info.round}`,
+                    info.aborted ? "failed" : "done",
+                  );
+                },
+              },
+            });
+            deepResearchReport = dive;
+            discoveredForSources = dive.discoveredForSources;
+            for (const sq of dive.subQuestions) {
+              const state =
+                sq.status === "supported"
+                  ? "done"
+                  : sq.status === "partial"
+                    ? "running"
+                    : "failed";
+              researchProgress?.setStep(`dive:subq:${sq.subQuestionId}`, state);
+            }
+            const anyReadFailed =
+              dive.sources.some((s) => s.status === "failed") ||
+              dive.aborted;
+            researchProgress?.setStep(
+              "read",
+              anyReadFailed ? "failed" : "done",
+            );
+            researchProgress?.setStep("synthesize", "running");
+          } else if (hookSources && hookSources.length > 0) {
             // Phase 1 path: caller-provided sources.
             researchProgress?.setStep("search", "skipped");
             researchProgress?.addSteps(
@@ -1411,6 +1677,7 @@ async function executeTurn(
               explicitUrls,
               provider,
               signal: deepResearchSignal,
+              userId: String(userId),
             });
 
             if (discovery.aborted) {
@@ -1446,6 +1713,15 @@ async function executeTurn(
                 2,
               );
               researchProgress?.setStep("read", "running");
+              // Phase 10A — simpan sumber yang ditemukan (ID stabil w1..wN)
+              // agar bisa dipetakan ke status "read"/"failed"/"cancelled"/
+              // "found" setelah runDeepResearch selesai.
+              discoveredForSources = discovery.sources.map((s) => ({
+                id: s.id,
+                url: s.candidate.url,
+                ...(s.candidate.title ? { title: s.candidate.title } : {}),
+                ...(provider?.name ? { provider: provider.name } : {}),
+              }));
 
               const claims = input.hooks?.deepResearch?.claims;
               const report = await runDeepResearch(
@@ -1493,55 +1769,108 @@ async function executeTurn(
         } catch (err) {
           // Stop dari user harus tetap menghentikan seluruh turn.
           researchProgress?.finish(signal.aborted ? "cancelled" : "failed");
-          signal.throwIfAborted();
-
-          const timedOut = deepResearchSignal.aborted;
-          deepResearchReport = {
-            sources: [],
-            verifications: [],
-            partial: true,
-            aborted: timedOut,
-            reason: timedOut
-              ? "Batas waktu pencarian web tercapai."
-              : "Terjadi kesalahan saat mengambil sumber web.",
-          };
-          logger.warn(
-            { timedOut, errName: err instanceof Error ? err.name : "unknown" },
-            "DeepSearch did not finish",
-          );
+          // Phase 10A: JANGAN throwIfAborted di sini. `deepResearchReport`
+          // (mungkin sudah berisi source ber-status "aborted") harus
+          // dipublikasikan lewat `webSources` sebelum abort dipropagasi.
+          if (!signal.aborted) {
+            const timedOut = deepResearchSignal.aborted;
+            deepResearchReport = {
+              sources: [],
+              verifications: [],
+              partial: true,
+              aborted: timedOut,
+              reason: timedOut
+                ? "Batas waktu pencarian web tercapai."
+                : "Terjadi kesalahan saat mengambil sumber web.",
+            };
+            logger.warn(
+              {
+                timedOut,
+                errName: err instanceof Error ? err.name : "unknown",
+              },
+              "DeepSearch did not finish",
+            );
+          }
         }
-
-        // Kedua helper juga bisa mengembalikan report saat dibatalkan.
-        signal.throwIfAborted();
 
         if (deepResearchReport) {
           const report = deepResearchReport;
-          const firstIdByUrl = new Map<string, string>();
-          for (const item of report.evidence ?? []) {
-            if (
-              isPublicHttpUrl(item.finalUrl) &&
-              !firstIdByUrl.has(item.finalUrl)
-            ) {
-              firstIdByUrl.set(item.finalUrl, item.id);
-            }
-          }
-          if (report.evidence) webCitationIds = new Set(firstIdByUrl.values());
-          const passages = report.sources.flatMap((source) => {
-            if (source.status !== "ok") return [];
 
-            const meta = report.evidence?.find((item) => item.id === source.id);
-            const id = meta ? firstIdByUrl.get(meta.finalUrl) : source.id;
-            if (!id) return [];
+          // Phase 10A — bangun daftar sumber publik berstatus. Bila tidak
+          // ada entry untuk suatu source, status jatuh ke "found" (bila
+          // run tidak aborted) atau "cancelled" (bila aborted). Hanya
+          // status "read" yang dijadikan target sitasi [wN].
+          const publicSources = buildPublicWebSources({
+            discovered: discoveredForSources,
+            results: report.sources,
+            evidence: report.evidence ?? [],
+            aborted: report.aborted,
+            isPublicUrl: isPublicHttpUrl,
+          });
+          if (publicSources.length > 0) {
+            publicWebSources = publicSources;
+            // Emit SSE sekarang (sebelum agent loop) supaya UI sumber
+            // sudah menerima status "cancelled"/"found"/"failed"/"read"
+            // bahkan bila turn berhenti sebelum model menjawab.
+            sseSend("webSources", { webSources: publicSources });
+          }
+
+          const readIds = new Set(
+            publicSources
+              .filter((s) => s.status === "read")
+              .map((s) => s.id),
+          );
+          if (readIds.size > 0) webCitationIds = readIds;
+
+          const passages = report.sources.flatMap((source) => {
+            if (source.status !== "ok" || !readIds.has(source.id)) return [];
+            const meta = (report.evidence ?? []).find(
+              (item) => item.id === source.id,
+            );
+            if (!meta) return [];
             return source.passages
               .filter((passage) => passage.text.trim().length > 0)
               .map((passage) => ({
-                id,
-                title: meta?.title ?? source.label,
-                url: meta?.finalUrl,
-                limited: meta?.limited ?? false,
+                id: source.id,
+                title: meta.title ?? source.label,
+                url: meta.finalUrl,
+                limited: meta.limited ?? false,
                 text: passage.text,
               }));
           });
+
+          // Phase 14A — untuk DeepDive, minta model menyusun jawaban
+          // per subpertanyaan dengan pembeda periode/satuan/angka,
+          // menyatakan celah bukti, dan membatasi kesimpulan pada sumber
+          // berstatus "read". Petunjuk ini ditambahkan sebelum blok
+          // <web_evidence>; blok itu tetap menjadi sumber kutipan aktual.
+          if (input.deepDive === true) {
+            const dive = deepResearchReport;
+            if (
+              dive &&
+              "subQuestions" in dive &&
+              "rounds" in dive &&
+              "budget" in dive
+            ) {
+              const diveReport =
+                dive as import("./deepDive.js").DeepDiveReport;
+              const synthesisPlan = buildSynthesisPlan({
+                subQuestions: diveReport.subQuestions.map((sq) => ({
+                  id: sq.subQuestionId,
+                  text: sq.text,
+                  status: sq.status,
+                })),
+                sources: diveReport.sources,
+                evidence: diveReport.evidence ?? [],
+                publicWebSources: publicSources,
+                query: augmentedText,
+              });
+              extraSystemMessages.push({
+                role: "system",
+                content: synthesisPlan.instruction,
+              });
+            }
+          }
 
           if (passages.length > 0) {
             extraSystemMessages.push({
@@ -1572,6 +1901,9 @@ async function executeTurn(
             });
           }
         }
+
+        // Propagasi abort sekarang, setelah `webSources` dipublikasikan.
+        signal.throwIfAborted();
       }
     }
 
@@ -1624,11 +1956,11 @@ async function executeTurn(
         summaryLine: f.summaryLine,
         origin: f.origin,
       })),
-      attachmentIds,
+      attachmentIds: effectiveAttachmentIds,
       ...(extraSystemMessages.length > 0 ? { extraSystemMessages } : {}),
     });
 
-    const { messages, reference, overBudget } = contextMeta;
+    const { messages, reference, overBudget, inlinedFileIds } = contextMeta;
 
     if (reference) {
       logger.info(
@@ -1671,8 +2003,8 @@ async function executeTurn(
 
     const harness = classifyTurn({
       deepThink: input.deepThink === true,
-      text: augmentedText,
-      attachmentCount: attachmentIds.length,
+     text: augmentedText,
+      attachmentCount: effectiveAttachmentIds.length,
       fileCount: files.length,
       historyLen: history.length,
       hasRetrieval: retrieved.length > 0,
@@ -1690,22 +2022,16 @@ async function executeTurn(
       "harness decision",
     );
 
-    const identityKind = detectDirectIdentityQuestion(text);
+        const identityKind = detectDirectIdentityQuestion(augmentedText);
 
     if (identityKind) {
       transition("GENERATING");
       selectedModel(harness.model, false);
 
-      const asksMainModel =
-        /\bmain\s*model\b/i.test(text) ||
-        /\bmodel\s+(?:utama|main)\b/i.test(text) ||
-        /\bmodel\s+(?:utamanya|mainnya)\b/i.test(text);
-      const reportedModel = asksMainModel ? env.MODEL_MAIN : harness.model;
-
       const identityBlocks: Block[] = [
         {
           type: "text",
-          markdown: buildIdentityAnswer(identityKind, text, reportedModel),
+          markdown: buildIdentityAnswer(identityKind, text),
         },
       ];
 
@@ -1731,6 +2057,39 @@ async function executeTurn(
       };
     }
 
+    if (detectInternalInstructionRequest(augmentedText)) {
+      transition("GENERATING");
+      selectedModel(harness.model, false);
+
+      const internalBlocks: Block[] = [
+        {
+          type: "text",
+          markdown: buildInternalInstructionAnswer(augmentedText),
+        },
+      ];
+
+      for (const block of internalBlocks) {
+        emitter.emitAtomic(block);
+      }
+
+      await saveAssistantMessage(
+        input,
+        messageId,
+        sessionId,
+        userId,
+        internalBlocks,
+        "done",
+      );
+
+      finalStatus = "done";
+      transition("DONE");
+
+      return {
+        status: "done",
+        blocks: internalBlocks,
+      };
+    }
+
     // ── Prompt cache lookup (Phase 2) ───────────────────────────────
     const isMediaGeneration = explicitMediaMode;
     const directPlacement =
@@ -1753,7 +2112,7 @@ async function executeTurn(
         ? "place_image_in_pdf"
         : explicitMediaMode || pdfPlacement
           ? undefined
-          : detectFileAction(text);
+          : detectFileAction(effectiveInstruction);
 
     // Fase 2: resolver follow-up pendek — "mana bre?", "belum lu kirim",
     // "kirim ulang file itu". Hanya dipakai kalau detectFileAction kosong.
@@ -1788,11 +2147,11 @@ async function executeTurn(
         .map((b) => b.markdown)
         .join("\n");
 
-      const followUp = resolveFileFollowUp(text, {
+        const followUp = resolveFileFollowUp(effectiveInstruction, {
         sessionFiles,
         presentedFiles,
         ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
-        attachmentIds: attachmentIds.map(String),
+        attachmentIds: effectiveAttachmentIds,
       });
 
       if (followUp && followUp.action !== "clarify") {
@@ -1823,8 +2182,56 @@ async function executeTurn(
       !explicitMediaMode &&
       !fileAction &&
       allowedToolNames.includes("run_command")
-        ? detectTerminalIntent(text, listCommandNames())
+        ? detectTerminalIntent(effectiveInstruction, listCommandNames())
         : undefined;
+
+    // Phase 6E — record the actual route for observability and
+    // acceptance tests. Placed here because it needs `isMediaGeneration`,
+    // `fileAction`, and `terminalIntent`, all of which are declared above.
+    // This call does not change control flow; the existing agent loop,
+    // tool handlers, and retrieval pipeline run exactly as before. The
+    // classifier only collapses the decisions that already happened into
+    // one label.
+    try {
+      const routeDecision = classifyRoute({
+        text: augmentedText,
+        attachmentIds: effectiveAttachmentIds,
+        files: files.map((f) => ({
+          _id: String(f._id),
+          name: f.name,
+          status: f.status,
+          mime: f.mime,
+          origin: f.origin,
+        })),
+        inlinedFileIds,
+        retrievedChunkCount: retrieved.length,
+        needsClarification: clarificationInfo
+          ? { question: clarificationInfo.question }
+          : null,
+        explicitToolIntent: isMediaGeneration
+          ? "media"
+          : fileAction
+            ? "file"
+            : terminalIntent
+              ? "terminal"
+              : null,
+        complexity: finalComplexity.category,
+      });
+      logger.info(
+        {
+          metric: "route.classify.v1",
+          sessionId: sessionId.toString(),
+          route: routeDecision.route,
+          reason: routeDecision.reason,
+          hasEvidence: routeDecision.hasEvidence,
+          attachmentCount: routeDecision.attachmentCount,
+          clarificationQuestion: routeDecision.clarificationQuestion,
+        },
+        "route classification",
+      );
+    } catch (err) {
+      logger.debug({ err }, "route classification failed");
+    }
 
     let cacheKey: string | null = null;
 
@@ -1977,8 +2384,8 @@ async function executeTurn(
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
-      !terminalIntent &&
-      attachmentIds.length === 0 &&
+     !terminalIntent &&
+      effectiveAttachmentIds.length === 0 &&
       retrieved.length === 0 &&
       clarificationInfo === undefined &&
       !session.summary &&
@@ -1998,9 +2405,9 @@ async function executeTurn(
       const generationMode = generation?.mode ?? "auto";
 
       if (
-        isSemanticEligible({
+       isSemanticEligible({
           prompt: augmentedText,
-          attachmentCount: attachmentIds.length,
+          attachmentCount: effectiveAttachmentIds.length,
           retrievedCount: retrieved.length,
           historyLength: history.length,
           referenceAttachmentCount: referenceAttachmentIds.length,
@@ -2104,7 +2511,7 @@ async function executeTurn(
             "generate_pdf",
           ].includes(tool.function.name),
       ).length > 0;
-    const hasVision = attachmentIds.some((id) =>
+    const hasVision = effectiveAttachmentIds.some((id) =>
       files.some((f) => String(f._id) === id && f.mime.startsWith("image/")),
     );
 
@@ -2156,7 +2563,7 @@ async function executeTurn(
             ? {
                 requestedFileNames: followUpSuggestedName
                   ? [followUpSuggestedName]
-                  : requestedFiles(text),
+                  : requestedFiles(augmentedText),
               }
             : {}),
           ...(fileActionOverride ? { fileActionOverride } : {}),
@@ -2233,22 +2640,9 @@ async function executeTurn(
 
     const result = agentFallback.value;
 
-    let finalWebSources: IWebSource[] | undefined;
-    if (
-      !result.error &&
-      !result.aborted &&
-      webCitationIds &&
-      deepResearchReport?.evidence
-    ) {
-      const evidenceMap = new Map(
-        deepResearchReport.evidence.map((item) => [
-          item.id,
-          { title: item.title, url: item.finalUrl },
-        ]),
-      );
-      const collected = collectWebSourcesFromBlocks(result.blocks, evidenceMap);
-      if (collected.length > 0) finalWebSources = collected;
-    }
+    // Phase 10A — pakai `publicWebSources` (sudah dihitung sebelum agent
+    // loop) sebagai daftar web sources publik. Tidak lagi memfilter ke
+    // hanya yang dikutip; status tiap sumber disimpan untuk UI.
 
     tools.flush(result.aborted ? "TURN_ABORTED" : "TOOL_NOT_COMPLETED");
     finalStatus = result.aborted ? "aborted" : result.error ? "error" : "done";
@@ -2267,8 +2661,8 @@ async function executeTurn(
       {
         ...(result.usage !== undefined ? { usage: result.usage } : {}),
         ...(savedSources !== undefined ? { sources: savedSources } : {}),
-        ...(finalWebSources !== undefined
-          ? { webSources: finalWebSources }
+        ...(publicWebSources !== undefined && publicWebSources.length > 0
+          ? { webSources: publicWebSources }
           : {}),
         toolCalls: result.toolCalls,
         ...(finalStatus === "error" && finalErrorCode?.startsWith("COMMAND_")
@@ -2277,10 +2671,7 @@ async function executeTurn(
         ...(wasTruncated ? { truncated: true } : {}),
       },
     );
-
-    if (finalWebSources && finalWebSources.length > 0) {
-      sseSend("webSources", { webSources: finalWebSources });
-    }
+    // SSE `webSources` sudah dikirim di blok deepResearch di atas.
 
     // ── Prompt cache store (Phase 2) ───────────────────────────────
     if (
@@ -2315,8 +2706,8 @@ async function executeTurn(
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
-      !terminalIntent &&
-      attachmentIds.length === 0 &&
+     !terminalIntent &&
+      effectiveAttachmentIds.length === 0 &&
       retrieved.length === 0 &&
       clarificationInfo === undefined &&
       !session.summary &&
@@ -2324,9 +2715,9 @@ async function executeTurn(
       referenceAttachmentIds.length === 0
     ) {
       if (
-        isSemanticEligible({
+       isSemanticEligible({
           prompt: augmentedText,
-          attachmentCount: attachmentIds.length,
+          attachmentCount: effectiveAttachmentIds.length,
           retrievedCount: retrieved.length,
           historyLength: history.length,
           referenceAttachmentCount: referenceAttachmentIds.length,
@@ -2448,10 +2839,23 @@ async function executeTurn(
     else if (result.error) transition("ERROR");
     else transition("DONE");
 
+    const diveReport =
+      input.deepDive === true &&
+      deepResearchReport &&
+      "rounds" in deepResearchReport &&
+      "subQuestions" in deepResearchReport &&
+      "budget" in deepResearchReport &&
+      "discoveredForSources" in deepResearchReport
+        ? (deepResearchReport as import("./deepDive.js").DeepDiveReport)
+        : undefined;
+
     return {
       status: finalStatus,
       blocks: result.blocks,
-      ...(finalWebSources !== undefined ? { webSources: finalWebSources } : {}),
+      ...(publicWebSources !== undefined && publicWebSources.length > 0
+        ? { webSources: publicWebSources }
+        : {}),
+      ...(diveReport !== undefined ? { deepDive: diveReport } : {}),
       ...(finalUsage !== undefined ? { usage: finalUsage } : {}),
       ...(finalError !== undefined ? { error: finalError } : {}),
       ...(finalErrorCode !== undefined ? { errorCode: finalErrorCode } : {}),
@@ -2472,7 +2876,12 @@ async function executeTurn(
         userId,
         emitter.blocks,
         partialStatus,
-        savedSources !== undefined ? { sources: savedSources } : {},
+        {
+          ...(savedSources !== undefined ? { sources: savedSources } : {}),
+          ...(publicWebSources !== undefined && publicWebSources.length > 0
+            ? { webSources: publicWebSources }
+            : {}),
+        },
       );
     } catch (saveErr) {
       logger.error(

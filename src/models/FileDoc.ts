@@ -47,7 +47,10 @@ export interface IFileDocMediaMeta {
 
 export interface IFileDoc {
   userId: Types.ObjectId;
-  sessionId: Types.ObjectId;
+  /** Sesi untuk file upload sesi atau generated. Null/undefined untuk file proyek. */
+  sessionId?: Types.ObjectId;
+  /** Proyek untuk file upload proyek. Null/undefined untuk file sesi/generated. */
+  projectId?: Types.ObjectId;
   origin: FileOrigin;
   name: string;
   mime: string;
@@ -142,7 +145,8 @@ const mediaMetaSchema = new Schema<IFileDocMediaMeta>(
 const fileDocSchema = new Schema<IFileDoc>(
   {
     userId: { type: Types.ObjectId, ref: "User", required: true },
-    sessionId: { type: Types.ObjectId, ref: "Session", required: true },
+    sessionId: { type: Types.ObjectId, ref: "Session", required: false },
+    projectId: { type: Types.ObjectId, ref: "Project", default: null },
     origin: { type: String, enum: ["upload", "generated"], required: true },
     name: { type: String, required: true },
     mime: { type: String, required: true },
@@ -206,7 +210,24 @@ const fileDocSchema = new Schema<IFileDoc>(
   { timestamps: true },
 );
 
+fileDocSchema.pre("validate", function () {
+  const hasSession = this.sessionId != null;
+  const hasProject = this.projectId != null;
+
+  if (this.origin === "generated") {
+    if (!hasSession || hasProject) {
+      throw new Error("generated FileDoc requires sessionId only");
+    }
+    return;
+  }
+
+  if (hasSession === hasProject) {
+    throw new Error("upload FileDoc requires exactly one of sessionId or projectId");
+  }
+});
+
 fileDocSchema.index({ sessionId: 1, createdAt: 1 });
+fileDocSchema.index({ projectId: 1, createdAt: -1 });
 fileDocSchema.index({ status: 1, createdAt: 1 });
 // Flush media expired (§7.6) — batch query utama.
 fileDocSchema.index({ expiresAt: 1, status: 1 });

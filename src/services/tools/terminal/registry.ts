@@ -15,6 +15,12 @@ export interface TerminalCommandContext {
   readFileText: (fileId: string) => Promise<string>;
   /** Baca file user sebagai Buffer (untuk hashing). */
   readFileBytes: (fileId: string) => Promise<Buffer>;
+  /**
+   * Phase 6F — abort signal dari turn (user cancel). Command yang spawn
+   * subprocess atau Worker harus mendengarkan signal ini dan berhenti
+   * secepat mungkin. Opsional untuk kompatibilitas command lama.
+   */
+  abortSignal?: AbortSignal;
 }
 
 export interface TerminalCommandResult {
