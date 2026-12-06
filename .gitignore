@@ -34,3 +34,5 @@ Thumbs.dbtests/
 scripts/
 
 /tests/
+
+/.venv-bu/
