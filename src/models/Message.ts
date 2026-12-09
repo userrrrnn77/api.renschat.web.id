@@ -8,6 +8,7 @@ import mongoose, {
   type SchemaDefinitionProperty,
 } from "mongoose";
 import { Block } from "../services/blocks/schemas.js";
+import type { TurnActivity } from "../services/chat/turnActivity.js";
 import { z } from "zod";
 
 export interface IToolCall {
@@ -63,9 +64,14 @@ export interface IMessage {
   sources?: IMessageSource[];
   deepResearch?: boolean;
   deepThink?: boolean;
+  deepDive?: boolean;
   webSources?: IWebSource[];
   truncated?: boolean;
   errorCode?: string;
+  /** Phase 2 — penyebab truncated spesifik (tool_calls / output_tokens). */
+  limitReason?: "tool_calls" | "output_tokens";
+  /** Phase 1 — metadata urutan aktivitas; undefined untuk pesan lama. */
+  activity?: TurnActivity[];
   tokenEstimate: number;
   /** Phase 5 — versi estimator token. Undefined untuk row lama. */
   tokenEstimateVersion?: string;
@@ -133,6 +139,30 @@ const sourceSchema = new Schema<IMessageSource>(
   { _id: false },
 );
 
+const activitySchema = new Schema<TurnActivity>(
+  {
+    id: { type: String, required: true },
+    order: { type: Number, required: true },
+    beforeIndex: { type: Number, required: true },
+    kind: {
+      type: String,
+      enum: ["thinking", "tool", "drafting"],
+      required: true,
+    },
+    state: {
+      type: String,
+      enum: ["running", "done", "failed", "stopped"],
+      required: true,
+    },
+    durationMs: { type: Number, default: undefined },
+    toolName: { type: String, default: undefined },
+    publicText: { type: String, default: undefined },
+    revision: { type: Number, default: undefined },
+    totalDurationMs: { type: Number, default: undefined },
+  },
+  { _id: false },
+);
+
 const webSourceSchema = new Schema<IWebSource>(
   {
     id: { type: String, required: true },
@@ -177,9 +207,16 @@ const messageSchema = new Schema<IMessage>(
     sources: { type: [sourceSchema], default: undefined },
     deepResearch: Boolean,
     deepThink: Boolean,
+    deepDive: Boolean,
     webSources: { type: [webSourceSchema], default: undefined },
+    activity: { type: [activitySchema], default: undefined },
     truncated: Boolean,
     errorCode: String,
+    limitReason: {
+      type: String,
+      enum: ["tool_calls", "output_tokens"],
+      default: undefined,
+    },
     tokenEstimate: { type: Number, default: 0 },
     tokenEstimateVersion: { type: String, default: undefined },
     summarized: { type: Boolean, default: false },

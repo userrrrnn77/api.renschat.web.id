@@ -84,6 +84,20 @@ export interface RunTurnResult {
   error?: string;
   errorCode?: string;
   truncated?: boolean;
+  /** Phase 2 — penyebab truncated spesifik bila diketahui. */
+  limitReason?: "tool_calls" | "output_tokens";
+  /**
+   * Phase 2 — telemetri safety untuk turn ini. Tidak termasuk konten
+   * prompt. `completedAtPerfMs` adalah nilai absolut `performance.now()`
+   * di proses coordinator; `streamTurn` menguranginya dengan `startedAt`
+   * miliknya sendiri (origin sama) untuk menghitung `safetyCompleteMs`.
+   */
+  safety?: {
+    reasonCode: string;
+    allowed: boolean;
+    durationMs: number;
+    completedAtPerfMs: number;
+  };
   clarification?: {
     questionId: string;
     question: string;

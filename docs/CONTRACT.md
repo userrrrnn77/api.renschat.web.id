@@ -262,7 +262,25 @@ Dikirim sebelum `message.end` bila ada error setelah streaming dimulai. `code` y
 
 `index` monoton naik di dalam satu turn, dimulai dari `0`. Urutan `index` = urutan tampil di UI. Tidak ada gap.
 
-Satu-satunya event di luar urutan ini adalah `message.start`, `title`, `message.end`, `error`, dan `tool.start`/`tool.end` — semuanya bukan blok dan tidak memiliki `index`.
+### 3.8 `activity.upsert` (termasuk progres publik)
+
+Kontrak kanonik Phase 2: satu entri aktivitas per langkah, memuat
+`publicText?` + `revision?` bila model mempublikasikan kalimat progres.
+Server yang menentukan `id`, `order`, `beforeIndex`, `revision`, waktu,
+dan `state`. Model hanya memberi kalimat lewat record `RS_PROGRESS` di
+awal baris (lihat Phase 1); server memvalidasi lalu memanggil
+`TurnActivityAccumulator.setNarration(text, publicStarted)`.
+
+```json
+{
+  "id": "drafting:0",
+  "order": 0,
+  "beforeIndex": 0,
+  "kind": "drafting",
+  "state": "running",
+  "publicText": "Mengecek prefix aplikasi di src/app.ts.",
+  "revision": 0
+}
 
 ## 5. Block atomik
 
@@ -302,7 +320,29 @@ Bila loop agent mencapai `MAX_TOOL_ITERATIONS` (default 8) tanpa selesai natural
 
 ### 6.5 Safety gate
 
-Bila input user ditolak oleh content safety (opsional, `SAFETY_ENABLED=true`), backend mengirim satu text block penolakan, lalu `message.end` dengan `status: "done"`. Model utama tidak dipanggil. Tidak ada blok lain di giliran itu.
+`SAFETY_ENABLED=true` menjalankan pemeriksaan keamanan sebelum model
+utama. Empat outcome, masing-masing dengan bentuk SSE sendiri:
+
+1. `SAFE` / `SAFETY_DISABLED` — turn lanjut normal, tidak ada event
+   khusus. Klien tidak perlu membedakan.
+2. `UNSAFE` — satu `text` block penolakan ("Maaf, aku tidak bisa
+   membantu…"), lalu `message.end` dengan `status: "done"`. Tidak ada
+   event `error`. Model utama tidak dipanggil.
+3. `SAFETY_TIMEOUT` / `SAFETY_AMBIGUOUS` / `SAFETY_ERROR` — satu
+   `text` block penjelasan singkat ("Verifikasi keamanan sementara tidak
+   dapat diselesaikan…"), event `error` dengan `code` = reason code,
+   lalu `message.end` dengan `status: "error"`. Retryable di klien.
+   Model utama tidak dipanggil. Tidak menyebut konten user melanggar
+   kebijakan.
+4. `SAFETY_INPUT_TOO_LONG` — satu `text` block penjelasan batas input,
+   event `error` dengan `code: "SAFETY_INPUT_TOO_LONG"`, lalu
+   `message.end` dengan `status: "error"`. Retryable dengan input yang
+   lebih kecil.
+
+Detail internal classifier (model, timeout, retry upstream, budget
+token) bukan bagian kontrak publik. `message.start` tetap dikirim
+sebagai event pertama SSE, sebelum pemeriksaan keamanan selesai, agar
+klien bisa menampilkan indikator stream segera.
 
 ## 7. Reload sesi
 

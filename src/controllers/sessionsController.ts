@@ -246,18 +246,14 @@ export async function getSession(req: Request, res: Response): Promise<void> {
       ...serializeSession(session),
       summary: session.summary,
     },
-    messages: page.map((m) => ({
-      id: String(m._id),
-      role: m.role,
-      ...(m.role === "user" && {
-        attachments: (m.attachmentIds ?? []).flatMap((id) => {
-          const file = attachmentById.get(String(id));
-          return file ? [file] : [];
-        }),
-      }),
-      blocks:
+    messages: page.map((m) => {
+      // Phase 1 — filter text kosong lewat flatMap dan kumpulkan index
+      // original yang dibuang agar `beforeIndex` activity bisa dipetakan
+      // ulang. Blok non-text selalu lolos.
+      const removedIndices: number[] = [];
+      const filteredBlocks =
         m.role === "assistant"
-          ? m.blocks.flatMap((block): typeof m.blocks => {
+          ? m.blocks.flatMap((block, originalIndex): typeof m.blocks => {
               if (block.type !== "text") return [block];
 
               const markdown = block.markdown
@@ -266,16 +262,49 @@ export async function getSession(req: Request, res: Response): Promise<void> {
                 .join("\n")
                 .trim();
 
-              return markdown ? [{ ...block, markdown }] : [];
+              if (markdown) return [{ ...block, markdown }];
+              removedIndices.push(originalIndex);
+              return [];
             })
-          : m.blocks,
-      status: m.status,
-      ...(m.errorCode ? { errorCode: m.errorCode } : {}),
-      ...(m.webSources?.length ? { webSources: m.webSources } : {}),
-      ...(m.sources !== undefined ? { sources: m.sources } : {}),
-      ...(m.truncated ? { truncated: true } : {}),
-      createdAt: m.createdAt.toISOString(),
-    })),
+          : m.blocks;
+
+      // Remap `beforeIndex` bila ada blok yang dibuang. Pesan lama tanpa
+      // field `activity` tetap `undefined` (hindari backfill).
+      const activity =
+        m.role === "assistant" && m.activity
+          ? m.activity.map((a) => ({
+              ...a,
+              beforeIndex:
+                removedIndices.length === 0
+                  ? a.beforeIndex
+                  : Math.max(
+                      0,
+                      a.beforeIndex -
+                        removedIndices.filter((r) => r < a.beforeIndex).length,
+                    ),
+            }))
+          : m.activity;
+
+      return {
+        id: String(m._id),
+        role: m.role,
+        ...(m.role === "user" && {
+          attachments: (m.attachmentIds ?? []).flatMap((id) => {
+            const file = attachmentById.get(String(id));
+            return file ? [file] : [];
+          }),
+        }),
+        blocks: filteredBlocks,
+        ...(activity !== undefined && activity.length > 0 ? { activity } : {}),
+        status: m.status,
+        ...(m.errorCode ? { errorCode: m.errorCode } : {}),
+        ...(m.webSources?.length ? { webSources: m.webSources } : {}),
+        ...(m.sources !== undefined ? { sources: m.sources } : {}),
+        ...(m.truncated ? { truncated: true } : {}),
+        ...(m.limitReason ? { limitReason: m.limitReason } : {}),
+        createdAt: m.createdAt.toISOString(),
+      };
+    }),
     nextCursor,
   });
 }

@@ -2,6 +2,8 @@
 
 import { randomUUID } from "node:crypto";
 import { TurnReceiptModel, type RunState } from "../../models/TurnReceipt.js";
+import type { TurnActivity } from "./turnActivity.js";
+import { ACTIVITY_CHECKPOINT_CAP } from "./turnActivityRecovery.js";
 import { MessageModel } from "../../models/Message.js";
 import { TurnQuestionModel } from "../../models/TurnQuestion.js";
 import { AppError } from "../../middleware/error.js";
@@ -113,6 +115,23 @@ export async function appendResearchProgress(key: string, assistantId: string, p
   );
 }
 
+/**
+ * Phase 2 — simpan checkpoint activity terbatas pada receipt.
+ * Tidak menulis ke `events`. Guard state mencegah write lama menghidupkan
+ * spinner setelah receipt terminal; flush terminal dilakukan sebelum
+ * `executeOwned` menandai receipt selesai.
+ */
+export async function saveTurnActivity(
+  key: string,
+  assistantId: string,
+  activity: TurnActivity[],
+): Promise<void> {
+  await TurnReceiptModel.updateOne(
+    { _id: key, assistantId, state: { $in: ["running", "stopping"] } },
+    { $set: { activity: activity.slice(0, ACTIVITY_CHECKPOINT_CAP) } },
+  );
+}
+
 export async function readRun(key: string) {
   let row = await TurnReceiptModel.findById(key).read("primary").lean();
   if (!row?.state) throw AppError.notFound();
@@ -155,10 +174,27 @@ export async function readRun(key: string) {
           .select("_id question multi options expiresAt")
           .lean()
       : null;
+  const terminalActivityState =
+    state === "done"
+      ? ("done" as const)
+      : state === "aborted" || state === "interrupted"
+        ? ("stopped" as const)
+        : state === "error"
+          ? ("failed" as const)
+          : undefined;
+
+  const activity = row.activity?.map((entry) =>
+    terminalActivityState && entry.state === "running"
+      ? { ...entry, state: terminalActivityState }
+      : entry,
+  );
+
   return {
     state,
     messageId: String(row.assistantId),
+    assistantId: String(row.assistantId),
     userMessageId: String(row.userMessageId),
+    ...(activity !== undefined ? { activity } : {}),
     researchProgress: (row.events ?? []).slice().reverse().find((event) => event.type === "research.progress")?.payload,
     events: (row.events ?? []).map((e, i) => ({
       seq: i + 1,

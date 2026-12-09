@@ -13,6 +13,7 @@ interface TurnInput {
   generation?: GenerationInput;
   deepResearch?: boolean;
   deepThink?: boolean;
+  deepDive?: boolean;
 }
 
 /**
@@ -31,6 +32,7 @@ export function buildTurnFingerprint(input: TurnInput): string {
         input.generation ?? null,
         ...(input.deepResearch ? [true] : []),
         ...(input.deepThink ? ["deepThink"] : []),
+        ...(input.deepDive ? ["deepDive"] : []),
       ]),
     )
     .digest("hex");

@@ -27,7 +27,9 @@ import { maybeSummarize } from "../chat/summarizer.js";
 import {
   buildSafetyContextFromHistory,
   checkSafety,
+  type SafetyResult,
 } from "../safety/guard.js";
+import { interpretSafetyOutcome } from "../safety/outcome.js";
 import { BlockEmitter } from "../chat/blockEmitter.js";
 import { waitForReady } from "../ingest/index.js";
 import { detectClarification } from "./clarification.js";
@@ -117,14 +119,8 @@ import {
 import { runDeepDive } from "./deepDive.js";
 import { buildSynthesisPlan } from "./synthesis.js";
 import { getSearchProviderFromEnv } from "./searchProvider.js";
-import {
-  buildPublicWebSources,
-  type PublicWebSource,
-} from "./webSources.js";
-import {
-  createWebReadBudget,
-  withTurnReadBudget,
-} from "../tools/webReader.js";
+import { buildPublicWebSources, type PublicWebSource } from "./webSources.js";
+import { createWebReadBudget, withTurnReadBudget } from "../tools/webReader.js";
 import { isFallbackEligible } from "../llm/errorClassify.js";
 import { getFlag } from "../flags/runtimeFlags.js";
 import {
@@ -477,6 +473,8 @@ async function saveAssistantMessage(
     webSources?: IWebSource[];
     truncated?: boolean;
     errorCode?: string;
+    limitReason?: "tool_calls" | "output_tokens";
+    activity?: import("../chat/turnActivity.js").TurnActivity[];
   } = {},
 ): Promise<void> {
   const text = blocks.map((b) => blocksToText([b])).join("");
@@ -487,6 +485,7 @@ async function saveAssistantMessage(
     role: "assistant",
     ...(modes.deepResearch ? { deepResearch: true } : {}),
     ...(modes.deepThink ? { deepThink: true } : {}),
+    ...((modes as { deepDive?: boolean }).deepDive ? { deepDive: true } : {}),
     blocks,
     attachmentIds: [],
     status,
@@ -906,6 +905,7 @@ async function executeTurn(
   let finalUsage: Usage | undefined;
   let finalError: string | undefined;
   let finalErrorCode: string | undefined;
+  let finalLimitReason: RunTurnResult["limitReason"] | undefined;
   let clarificationInfo: RunTurnResult["clarification"] | undefined;
   let savedSources: SourcePayload[] | undefined;
   let wasTruncated = false;
@@ -1023,7 +1023,7 @@ async function executeTurn(
           .map((file) => String(file._id)),
       );
 
-       referenceImageIds = attachedIds.filter((id) => imageIds.has(id));
+      referenceImageIds = attachedIds.filter((id) => imageIds.has(id));
     }
 
     const fileTaskDecision = detectFileTask({
@@ -1080,32 +1080,88 @@ async function executeTurn(
     const safetyContext = buildSafetyContextFromHistory(
       history.map((m) => ({ role: m.role, text: blocksToText(m.blocks) })),
     );
-    const safetyResult = await checkSafety({
-      text: effectiveInstruction,
-      context: safetyContext,
-      attachmentDigests,
-    });
-    if (!safetyResult.safe) {
-      const refusal: Block = {
-        type: "text",
-        markdown:
-          "Maaf, aku tidak bisa membantu dengan permintaan itu. Silakan ajukan pertanyaan lain.",
-      };
-      emitter.emitAtomic(refusal);
+    // Phase 2 — setiap outcome safety dipetakan eksplisit:
+    //   SAFE / SAFETY_DISABLED → lanjut
+    //   UNSAFE                 → refusal konten, status "done"
+    //   SAFETY_TIMEOUT/AMBIGUOUS/ERROR → kegagalan verifikasi, status "error"
+    //   SAFETY_INPUT_TOO_LONG  → batas input, status "error"
+    // Model utama tidak dipanggil di jalur non-proceed.
+    // Phase 1 — status sebelum await agar terlihat saat classifier lambat.
+    // Dikirim langsung lewat kanal `status` (bukan `transition`) supaya
+    // tidak membuat transisi internal ilegal: `checking_safety` bukan
+    // Phase internal. Fase ini digantikan oleh transisi berikutnya pada
+    // jalur SAFE, atau oleh blok outcome safety + message.end pada jalur
+    // refusal/error/timeout/abort.
+    sseSend("status", { phase: "checking_safety" });
+    const safetyStartedAt = performance.now();
+    const safetyResult: SafetyResult = await checkSafety(
+      {
+        text: effectiveInstruction,
+        context: safetyContext,
+        attachmentDigests,
+      },
+      { signal },
+    );
+    const safetyDurationMs = Math.round(performance.now() - safetyStartedAt);
+    let safetySummary: NonNullable<RunTurnResult["safety"]> = {
+      reasonCode: safetyResult.reasonCode,
+      allowed: safetyResult.safe,
+      durationMs: safetyDurationMs,
+      completedAtPerfMs: performance.now(),
+    };
+    logger.info(
+      {
+        metric: "safety.gate.v2",
+        runId: messageId.toString(),
+        sessionId: sessionId.toString(),
+        phase: "pre_clarification",
+        reasonCode: safetyResult.reasonCode,
+        category: safetyResult.category,
+        allowed: safetyResult.safe,
+        durationMs: safetyDurationMs,
+      },
+      "safety gate result",
+    );
+
+    const safetyOutcome = interpretSafetyOutcome(safetyResult);
+    if (
+      safetyOutcome.kind !== "proceed" &&
+      safetyOutcome.block &&
+      safetyOutcome.status
+    ) {
+      emitter.emitAtomic(safetyOutcome.block);
       await saveAssistantMessage(
         input,
         messageId,
         sessionId,
         userId,
-        [refusal],
-        "done",
+        [safetyOutcome.block],
+        safetyOutcome.status,
+        {
+          ...(safetyOutcome.errorCode
+            ? { errorCode: safetyOutcome.errorCode }
+            : {}),
+        },
       );
-      finalStatus = "done";
-      transition("DONE");
-      return { status: "done", blocks: [refusal] };
+      if (safetyOutcome.kind === "refusal") {
+        transition("DONE");
+      } else {
+        transition("ERROR");
+      }
+      return {
+        status: safetyOutcome.status,
+        blocks: [safetyOutcome.block],
+        ...(safetyOutcome.errorCode
+          ? { errorCode: safetyOutcome.errorCode }
+          : {}),
+        ...(safetyOutcome.status === "error"
+          ? { error: safetyOutcome.block.markdown }
+          : {}),
+        safety: safetySummary,
+      };
     }
 
-     // Saat user memakai Reply atau menempel teks, composer membungkus
+    // Saat user memakai Reply atau menempel teks, composer membungkus
     // konteks tersebut. Hanya instruksi user yang boleh memicu edit.
     const instruction = effectiveInstruction;
 
@@ -1242,7 +1298,7 @@ async function executeTurn(
       return answer;
     };
 
-   // ── Clarification detection ─────────────────────────────────────
+    // ── Clarification detection ─────────────────────────────────────
     let augmentedText = effectiveInstruction;
     // Phase 1 — deteksi permintaan gambar baru yang lebih ketat.
     // Kata "gambar" saja tidak cukup; harus ada niat membuat baru.
@@ -1250,7 +1306,7 @@ async function executeTurn(
       plan.mode === "image" ||
       plan.mode === "video" ||
       (!pdfPlacement && isNewImageRequestPrompt(instruction));
-   const question =
+    const question =
       explicitMediaMode || pdfPlacement
         ? null
         : (pendingFileTaskQuestion ??
@@ -1275,7 +1331,7 @@ async function executeTurn(
     if (question) {
       try {
         // Keputusan retrieval dibuat setelah instruksi user dilengkapi.
-       const answer = await askClarification(question, "CLARIFYING");
+        const answer = await askClarification(question, "CLARIFYING");
         augmentedText = `${effectiveInstruction}\n\n[Klarifikasi user — "${question.question}": ${answer.join(", ")}]`;
 
         const answerText = answer.join(", ").trim();
@@ -1283,35 +1339,82 @@ async function executeTurn(
           // Include the current-turn question and answer alongside the
           // prior branch so the classifier judges the completed request
           // rather than the answer in isolation.
-          const safetyAfterClarification = await checkSafety({
-            text: answerText,
-            context: [
-              ...safetyContext,
-              {
-                role: "clarification",
-                text: `Q: ${question.question}\nA: ${answer.join(", ")}`,
-              },
-            ],
-            attachmentDigests,
-          });
-          if (!safetyAfterClarification.safe) {
-            const refusal: Block = {
-              type: "text",
-              markdown:
-                "Maaf, aku tidak bisa membantu dengan permintaan itu. Silakan ajukan pertanyaan lain.",
-            };
-            emitter.emitAtomic(refusal);
+          // Phase 1 — status sebelum await; termasuk pemeriksaan setelah
+          // klarifikasi. Fase digantikan oleh blok/transisi berikutnya.
+          sseSend("status", { phase: "checking_safety" });
+          const safetyAfterStartedAt = performance.now();
+          const safetyAfterClarification: SafetyResult = await checkSafety(
+            {
+              text: answerText,
+              context: [
+                ...safetyContext,
+                {
+                  role: "clarification",
+                  text: `Q: ${question.question}\nA: ${answer.join(", ")}`,
+                },
+              ],
+              attachmentDigests,
+            },
+            { signal },
+          );
+          const safetyAfterDurationMs = Math.round(
+            performance.now() - safetyAfterStartedAt,
+          );
+          safetySummary = {
+            reasonCode: safetyAfterClarification.reasonCode,
+            allowed: safetyAfterClarification.safe,
+            durationMs: safetySummary.durationMs + safetyAfterDurationMs,
+            completedAtPerfMs: performance.now(),
+          };
+          logger.info(
+            {
+              metric: "safety.gate.v2",
+              runId: messageId.toString(),
+              sessionId: sessionId.toString(),
+              phase: "post_clarification",
+              reasonCode: safetyAfterClarification.reasonCode,
+              allowed: safetyAfterClarification.safe,
+              durationMs: safetyAfterDurationMs,
+            },
+            "safety gate result",
+          );
+
+          const afterOutcome = interpretSafetyOutcome(safetyAfterClarification);
+          if (
+            afterOutcome.kind !== "proceed" &&
+            afterOutcome.block &&
+            afterOutcome.status
+          ) {
+            emitter.emitAtomic(afterOutcome.block);
             await saveAssistantMessage(
               input,
               messageId,
               sessionId,
               userId,
-              [refusal],
-              "done",
+              [afterOutcome.block],
+              afterOutcome.status,
+              {
+                ...(afterOutcome.errorCode
+                  ? { errorCode: afterOutcome.errorCode }
+                  : {}),
+              },
             );
-            finalStatus = "done";
-            transition("DONE");
-            return { status: "done", blocks: [refusal] };
+            if (afterOutcome.kind === "refusal") {
+              transition("DONE");
+            } else {
+              transition("ERROR");
+            }
+            return {
+              status: afterOutcome.status,
+              blocks: [afterOutcome.block],
+              ...(afterOutcome.errorCode
+                ? { errorCode: afterOutcome.errorCode }
+                : {}),
+              ...(afterOutcome.status === "error"
+                ? { error: afterOutcome.block.markdown }
+                : {}),
+              safety: safetySummary,
+            };
           }
         }
       } catch (err) {
@@ -1351,7 +1454,7 @@ async function executeTurn(
     }
 
     // ── Phase 9: retrieval decision (final) ─────────────────────────
-     const finalComplexity = classifyPromptComplexity({
+    const finalComplexity = classifyPromptComplexity({
       text: augmentedText,
       attachmentIds: effectiveAttachmentIds,
     });
@@ -1578,9 +1681,7 @@ async function executeTurn(
             // Phase 13A — DeepDive: dekomposisi + multi-putaran.
             const dive = await runDeepDive({
               query: hookQuery ?? augmentedText,
-              ...(explicitUrls.length > 0
-                ? { explicitUrls }
-                : {}),
+              ...(explicitUrls.length > 0 ? { explicitUrls } : {}),
               provider,
               signal: deepResearchSignal,
               userId: String(userId),
@@ -1639,8 +1740,7 @@ async function executeTurn(
               researchProgress?.setStep(`dive:subq:${sq.subQuestionId}`, state);
             }
             const anyReadFailed =
-              dive.sources.some((s) => s.status === "failed") ||
-              dive.aborted;
+              dive.sources.some((s) => s.status === "failed") || dive.aborted;
             researchProgress?.setStep(
               "read",
               anyReadFailed ? "failed" : "done",
@@ -1816,9 +1916,7 @@ async function executeTurn(
           }
 
           const readIds = new Set(
-            publicSources
-              .filter((s) => s.status === "read")
-              .map((s) => s.id),
+            publicSources.filter((s) => s.status === "read").map((s) => s.id),
           );
           if (readIds.size > 0) webCitationIds = readIds;
 
@@ -1852,8 +1950,7 @@ async function executeTurn(
               "rounds" in dive &&
               "budget" in dive
             ) {
-              const diveReport =
-                dive as import("./deepDive.js").DeepDiveReport;
+              const diveReport = dive as import("./deepDive.js").DeepDiveReport;
               const synthesisPlan = buildSynthesisPlan({
                 subQuestions: diveReport.subQuestions.map((sq) => ({
                   id: sq.subQuestionId,
@@ -1957,10 +2054,44 @@ async function executeTurn(
         origin: f.origin,
       })),
       attachmentIds: effectiveAttachmentIds,
+      // Phase 3 — samakan kondisi prompt builder dengan demux di
+      // `agentLoop.runAgent`:
+      //   publicProgressEnabled =
+      //     !requiredTool && !input.fileAction && env.PUBLIC_PROGRESS_NARRATION_ENABLED
+      // `requiredTool` di agentLoop = keberadaan `requiredMediaTool` dari
+      // coordinator, yaitu `forceImageTool`. Ekspresi di bawah identik
+      // secara semantik dan sudah tersedia di titik ini (dideklarasikan
+      // lebih awal). Tanpa ini, prompt RS_PROGRESS bisa ditempel untuk
+      // turn yang demux-nya menonaktifkan parsing — marker bisa bocor
+      // ke jawaban.
+      // Phase 3 — `requiredTool` di demux = keberadaan `requiredMediaTool`
+      // (yaitu `forceImageTool` di coordinator, dihitung sesudah
+      // `buildContext`). Ekspresi berikut identik secara semantik dan
+      // sudah tersedia di titik ini. Tidak perlu cek `!fileAction`:
+      // demux mengecek `!requiredTool && !input.fileAction` secara
+      // terpisah, jadi `requiredTool: true` sudah cukup mematikan narasi.
+      ...(explicitMediaMode && plan.allowedMediaTools.has("generate_image")
+        ? { hasRequiredTool: true }
+        : {}),
+      // Phase 3 — hint konservatif (over-estimate) untuk fileAction.
+      // `fileAction` final baru dihitung sesudah `buildContext` karena
+      // bergantung pada follow-up resolver (`resolveFileFollowUp` atas
+      // history + lastAssistantText). Over-estimate hanya mematikan
+      // narasi lebih sering dari seharusnya — no-op. Under-estimate
+      // membocorkan marker ke jawaban.
+      ...(Boolean(detectFileAction(effectiveInstruction)) || pdfPlacement
+        ? { hasFileAction: true }
+        : {}),
       ...(extraSystemMessages.length > 0 ? { extraSystemMessages } : {}),
     });
 
-    const { messages, reference, overBudget, inlinedFileIds } = contextMeta;
+    const {
+      messages,
+      reference,
+      overBudget,
+      inlinedFileIds,
+      evidenceCoverage,
+    } = contextMeta;
 
     if (reference) {
       logger.info(
@@ -2003,7 +2134,7 @@ async function executeTurn(
 
     const harness = classifyTurn({
       deepThink: input.deepThink === true,
-     text: augmentedText,
+      text: augmentedText,
       attachmentCount: effectiveAttachmentIds.length,
       fileCount: files.length,
       historyLen: history.length,
@@ -2022,7 +2153,7 @@ async function executeTurn(
       "harness decision",
     );
 
-        const identityKind = detectDirectIdentityQuestion(augmentedText);
+    const identityKind = detectDirectIdentityQuestion(augmentedText);
 
     if (identityKind) {
       transition("GENERATING");
@@ -2147,7 +2278,7 @@ async function executeTurn(
         .map((b) => b.markdown)
         .join("\n");
 
-        const followUp = resolveFileFollowUp(effectiveInstruction, {
+      const followUp = resolveFileFollowUp(effectiveInstruction, {
         sessionFiles,
         presentedFiles,
         ...(lastAssistantText !== undefined ? { lastAssistantText } : {}),
@@ -2239,6 +2370,7 @@ async function executeTurn(
       env.PROMPT_CACHE_ENABLED &&
       !input.deepResearch &&
       !input.deepThink &&
+      !input.deepDive &&
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
@@ -2365,6 +2497,7 @@ async function executeTurn(
           status: "done",
           blocks: cached.blocks,
           ...(cached.usage !== undefined ? { usage: cached.usage } : {}),
+          safety: safetySummary,
         };
       }
     }
@@ -2377,6 +2510,7 @@ async function executeTurn(
       env.EMBEDDING_ENABLED &&
       !input.deepResearch &&
       !input.deepThink &&
+      !input.deepDive &&
       // Phase 8A — semantic cache tidak di-key pada project. Saat
       // projectId diset, lewati lookup agar preferensi project tidak
       // diambil dari jawaban lintas-project.
@@ -2384,7 +2518,7 @@ async function executeTurn(
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
-     !terminalIntent &&
+      !terminalIntent &&
       effectiveAttachmentIds.length === 0 &&
       retrieved.length === 0 &&
       clarificationInfo === undefined &&
@@ -2405,7 +2539,7 @@ async function executeTurn(
       const generationMode = generation?.mode ?? "auto";
 
       if (
-       isSemanticEligible({
+        isSemanticEligible({
           prompt: augmentedText,
           attachmentCount: effectiveAttachmentIds.length,
           retrievedCount: retrieved.length,
@@ -2474,6 +2608,7 @@ async function executeTurn(
             status: "done",
             blocks: cachedBlocks,
             ...(cachedUsage !== undefined ? { usage: cachedUsage } : {}),
+            safety: safetySummary,
           };
         }
       }
@@ -2555,6 +2690,22 @@ async function executeTurn(
         return runAgent({
           messages,
           ...(webCitationIds ? { webCitationIds } : {}),
+          ...(evidenceCoverage ? { evidenceCoverage } : {}),
+          // Phase 2 — teruskan override turn-scoped ke demux. Tanpa ini,
+          // `buildContext` bisa menyisipkan instruksi RS_PROGRESS
+          // (publicProgressNarration=true) sementara demux di agentLoop
+          // jatuh ke env=false (undefined) — model menulis marker,
+          // demux tidak mem-parsing, marker bocor ke jawaban.
+          // Phase 2 — `RunTurnInput` belum mendeklarasikan field ini.
+          // Cast terlokalisasi sampai tipe di `types.ts` diperbarui.
+          ...((input as { publicProgressNarration?: boolean })
+            .publicProgressNarration !== undefined
+            ? {
+                publicProgressNarration: (
+                  input as { publicProgressNarration?: boolean }
+                ).publicProgressNarration,
+              }
+            : {}),
           ...(forceImageTool
             ? { requiredMediaTool: "generate_image" as const }
             : {}),
@@ -2650,6 +2801,9 @@ async function executeTurn(
     finalError = result.error;
     if (result.error) finalErrorCode = result.errorCode ?? "STREAM_ERROR";
     wasTruncated = result.truncated === true;
+    if (result.limitReason !== undefined) {
+      finalLimitReason = result.limitReason;
+    }
 
     await saveAssistantMessage(
       input,
@@ -2664,11 +2818,17 @@ async function executeTurn(
         ...(publicWebSources !== undefined && publicWebSources.length > 0
           ? { webSources: publicWebSources }
           : {}),
+        ...(result.activity !== undefined && result.activity.length > 0
+          ? { activity: result.activity }
+          : {}),
         toolCalls: result.toolCalls,
         ...(finalStatus === "error" && finalErrorCode?.startsWith("COMMAND_")
           ? { errorCode: finalErrorCode }
           : {}),
         ...(wasTruncated ? { truncated: true } : {}),
+        ...(finalLimitReason !== undefined
+          ? { limitReason: finalLimitReason }
+          : {}),
       },
     );
     // SSE `webSources` sudah dikirim di blok deepResearch di atas.
@@ -2696,6 +2856,7 @@ async function executeTurn(
       env.EMBEDDING_ENABLED &&
       !input.deepResearch &&
       !input.deepThink &&
+      !input.deepDive &&
       // Phase 8A — samakan dengan syarat lookup; jangan tulis ke
       // semantic cache saat project scope aktif.
       !session.projectId &&
@@ -2706,7 +2867,7 @@ async function executeTurn(
       !pdfPlacement &&
       !isMediaGeneration &&
       !fileAction &&
-     !terminalIntent &&
+      !terminalIntent &&
       effectiveAttachmentIds.length === 0 &&
       retrieved.length === 0 &&
       clarificationInfo === undefined &&
@@ -2715,7 +2876,7 @@ async function executeTurn(
       referenceAttachmentIds.length === 0
     ) {
       if (
-       isSemanticEligible({
+        isSemanticEligible({
           prompt: augmentedText,
           attachmentCount: effectiveAttachmentIds.length,
           retrievedCount: retrieved.length,
@@ -2863,6 +3024,10 @@ async function executeTurn(
         ? { clarification: clarificationInfo }
         : {}),
       ...(wasTruncated ? { truncated: true } : {}),
+      ...(finalLimitReason !== undefined
+        ? { limitReason: finalLimitReason }
+        : {}),
+      safety: safetySummary,
     };
   } catch (err) {
     researchProgress?.finish(signal.aborted ? "cancelled" : "failed");
@@ -2920,6 +3085,9 @@ async function executeTurn(
         ? { clarification: clarificationInfo }
         : {}),
       ...(wasTruncated ? { truncated: true } : {}),
+      ...(finalLimitReason !== undefined
+        ? { limitReason: finalLimitReason }
+        : {}),
     };
   }
 }

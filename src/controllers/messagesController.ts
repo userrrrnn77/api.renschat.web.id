@@ -33,7 +33,10 @@ import {
   executeOwned,
   requestStop,
   readRun,
+  saveTurnActivity,
 } from "../services/chat/runLifecycle.js";
+import type { TurnActivity } from "../services/chat/turnActivity.js";
+import { createActivityCheckpoint } from "../services/chat/turnActivityRecovery.js";
 import { withReservedSlot } from "../services/chat/turnSlots.js";
 import { admitTurn } from "../services/chat/turnAdmission.js";
 import { MessageFeedbackModel } from "../models/MessageFeedback.js";
@@ -55,6 +58,8 @@ export const PostMessageBody = z.object({
   /** Phase 3: aktifkan DeepSearch untuk turn ini. Default off. */
   deepResearch: z.boolean().optional(),
   deepThink: z.boolean().optional(),
+  /** Phase 3: aktifkan DeepDive untuk turn ini. Default off. */
+  deepDive: z.boolean().optional(),
   /** Phase 4: jika diset, user message ini di-update dan semua pesan
    * setelahnya dihapus sebelum turn baru dijalankan. */
   editOfMessageId: z.string().optional(),
@@ -65,6 +70,8 @@ const RegenerateBody = z.object({
   /** Phase 3: paksa DeepSearch untuk regenerate ini. */
   deepResearch: z.boolean().optional(),
   deepThink: z.boolean().optional(),
+  /** Phase 3: paksa DeepDive untuk regenerate ini. */
+  deepDive: z.boolean().optional(),
 });
 
 const RespondBody = z.object({
@@ -86,6 +93,7 @@ interface StreamTurnParams {
   generation?: z.infer<typeof GenerationInputSchema>;
   deepResearch?: boolean;
   deepThink?: boolean;
+  deepDive?: boolean;
 }
 
 /**
@@ -93,8 +101,13 @@ interface StreamTurnParams {
  * Dipakai oleh tiga flow: new message, edit, dan regenerate.
  * Tidak pernah throw setelah SSE headers terkirim — semua error
  * dikirim lewat event `error`.
+ *
+ * Phase 2 — diekspor agar integration test bisa memverifikasi byte SSE
+ * tanpa harus boot Express+Mongo. Kontrak publik (message.start → error
+ * (opsional) → message.end sekali) tidak berubah.
  */
-async function streamTurn(params: StreamTurnParams): Promise<void> {
+export async function streamTurn(params: StreamTurnParams): Promise<void> {
+  const streamTurnStartedAt = performance.now();
   const {
     res,
     userId,
@@ -105,6 +118,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
     generation,
     deepResearch,
     deepThink,
+    deepDive,
   } = params;
 
   const traceId =
@@ -133,12 +147,20 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
   res.on("close", onClose);
 
   const assistantId = params.assistantId ?? new Types.ObjectId();
+  const receipt = params.runKey;
+  const activityCheckpoint = receipt
+    ? createActivityCheckpoint(receipt, {
+        save: (key, activity) =>
+          saveTurnActivity(key, String(assistantId), activity),
+      })
+    : undefined;
   let terminalEventSent = false;
   const sendEnd = (
     status: FinalStatus,
     usage: RunTurnResult["usage"] | null,
     truncated = false,
     webSources?: RunTurnResult["webSources"],
+    limitReason?: RunTurnResult["limitReason"],
   ): void => {
     if (terminalEventSent) return;
     terminalEventSent = true;
@@ -147,6 +169,7 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
       status,
       usage: usage ?? null,
       ...(truncated ? { truncated: true } : {}),
+      ...(limitReason ? { limitReason } : {}),
       ...(webSources !== undefined && webSources.length > 0
         ? { webSources }
         : {}),
@@ -159,14 +182,17 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
       userMessageId: userMessageId.toString(),
       sessionId: sessionId.toString(),
     });
+    const messageStartSentAt = performance.now();
 
     let result: RunTurnResult;
+    let firstBlockSentAt: number | null = null;
+    let firstDeltaSentAt: number | null = null;
     try {
-      const receipt = params.runKey;
-      let writes = Promise.resolve();
+      let writes: Promise<void> = Promise.resolve();
+      let runStatus: FinalStatus | undefined;
       const execute = async () => {
         try {
-          return await runTurn({
+          const result = await runTurn({
             userId,
             sessionId,
             messageId: assistantId,
@@ -177,7 +203,30 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
             ...(traceId !== undefined ? { traceId } : {}),
             ...(deepThink ? { deepThink: true } : {}),
             ...(deepResearch ? { deepResearch: true } : {}),
+            ...(deepDive ? { deepDive: true } : {}),
             sseSend: (event, data) => {
+              if (
+                firstBlockSentAt === null &&
+                (event === "block.start" ||
+                  event === "block.delta" ||
+                  event === "block.end")
+              ) {
+                firstBlockSentAt = performance.now();
+              }
+              if (firstDeltaSentAt === null && event === "block.delta") {
+                firstDeltaSentAt = performance.now();
+              }
+              if (event === "activity.upsert" && activityCheckpoint) {
+                activityCheckpoint.record(data as TurnActivity);
+                writes = writes
+                  .then(() => activityCheckpoint.flush())
+                  .catch((err) => {
+                    logger.warn(
+                      { err },
+                      "could not persist activity checkpoint",
+                    );
+                  });
+              }
               if (event === "research.progress" && receipt) {
                 writes = writes.then(() => appendResearchProgress(receipt, String(assistantId), data))
                   .catch((err) => logger.warn({ err }, "could not persist research progress"));
@@ -186,7 +235,28 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
             },
             signal: ac.signal,
           });
+          runStatus = result.status;
+          return result;
         } finally {
+          if (activityCheckpoint) {
+            const closeState =
+              runStatus === "done"
+                ? "done"
+                : runStatus === "aborted" || ac.signal.aborted
+                  ? "stopped"
+                  : "failed";
+            activityCheckpoint.closeAll(closeState);
+            writes = writes
+              .then(() => activityCheckpoint.flush())
+              .catch((err) => {
+                logger.warn(
+                  { err },
+                  "could not flush terminal activity checkpoint",
+                );
+              });
+          }
+          // Flush terminal activity SEBELUM executeOwned menandai receipt
+          // selesai. Checkpoint gagal tidak menggagalkan jawaban.
           await writes;
         }
       };
@@ -210,6 +280,24 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
       return;
     }
 
+    // Fallback emit: coordinator bisa mengembalikan `blocks` tanpa
+    // men-stream-nya (mis. mock di integration test, atau jalur
+    // non-streaming di masa depan). Di produksi `runTurn` selalu
+    // men-stream via `sseSend` → `firstBlockSentAt` sudah terisi dan
+    // blok tidak dikirim ganda.
+    if (
+      firstBlockSentAt === null &&
+      result.blocks.length > 0 &&
+      !clientDisconnected &&
+      !ac.signal.aborted
+    ) {
+      firstBlockSentAt = performance.now();
+      result.blocks.forEach((block, index) => {
+        sse.send("block.start", { index, block });
+        sse.send("block.end", { index, block });
+      });
+    }
+
     if (result.error && !clientDisconnected && !ac.signal.aborted) {
       sse.send("error", {
         code: result.errorCode ?? "STREAM_ERROR",
@@ -217,11 +305,50 @@ async function streamTurn(params: StreamTurnParams): Promise<void> {
       });
     }
 
+    // Phase 2 — telemetri turn-level, tanpa isi prompt. Metrik safety
+    // dipisah dari `modelCalls` (perhitungan model utama di agentLoop)
+    // agar pemanggilan safety tidak tampak seperti "tidak ada aktivitas
+    // model sama sekali". `safetyCompleteMs` memakai performance.now()
+    // absolut dari coordinator (origin sama).
+    logger.info(
+      {
+        metric: "stream.timeline.v1",
+        messageId: assistantId.toString(),
+        sessionId: sessionId.toString(),
+        messageStartMs: Math.round(
+          messageStartSentAt - streamTurnStartedAt,
+        ),
+        ...(result.safety
+          ? {
+              safetyCompleteMs: Math.round(
+                result.safety.completedAtPerfMs - streamTurnStartedAt,
+              ),
+              safetyDurationMs: result.safety.durationMs,
+              safetyReasonCode: result.safety.reasonCode,
+              safetyAllowed: result.safety.allowed,
+            }
+          : {}),
+        firstBlockMs:
+          firstBlockSentAt !== null
+            ? Math.round(firstBlockSentAt - streamTurnStartedAt)
+            : null,
+        firstDeltaMs:
+          firstDeltaSentAt !== null
+            ? Math.round(firstDeltaSentAt - streamTurnStartedAt)
+            : null,
+        totalMs: Math.round(performance.now() - streamTurnStartedAt),
+        outcome: result.status,
+        errorCode: result.errorCode ?? null,
+      },
+      "stream timeline",
+    );
+
     sendEnd(
       result.status,
       result.usage ?? null,
       result.truncated,
       result.webSources,
+      result.limitReason,
     );
   } catch (err) {
     logger.error({ err }, "streamTurn error after SSE start");
@@ -322,6 +449,7 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
           attachmentIds,
           ...(body.deepThink ? { deepThink: true } : {}),
           ...(body.deepResearch ? { deepResearch: true } : {}),
+          ...(body.deepDive ? { deepDive: true } : {}),
           ...(body.generation !== undefined
             ? { generation: body.generation }
             : {}),
@@ -432,6 +560,7 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
       ...(body.deepResearch !== undefined
         ? { deepResearch: body.deepResearch }
         : {}),
+      ...(body.deepDive !== undefined ? { deepDive: body.deepDive } : {}),
     });
   };
 
@@ -605,6 +734,8 @@ export async function regenerateMessage(
     body.deepResearch === true ||
     target.deepResearch === true ||
     (target.webSources?.length ?? 0) > 0;
+  const wasDeepDive =
+    body.deepDive !== undefined ? body.deepDive : target.deepDive === true;
 
   await streamTurn({
     res,
@@ -617,6 +748,7 @@ export async function regenerateMessage(
     ...(body.generation !== undefined ? { generation: body.generation } : {}),
     deepThink: body.deepThink ?? target.deepThink ?? false,
     ...(wasDeepResearch ? { deepResearch: true } : {}),
+    ...(wasDeepDive ? { deepDive: true } : {}),
   });
 }
 

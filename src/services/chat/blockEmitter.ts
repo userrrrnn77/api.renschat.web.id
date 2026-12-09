@@ -39,11 +39,25 @@ export class BlockEmitter {
     this.currentIndex = null;
   }
 
+  /**
+   * Phase 5 — identitas file = `fileId` + `version`.
+   *
+   * Alasan:
+   * - Versi baru (v2) dari file yang sudah muncul di turn yang sama harus
+   *   tetap tampil — bukan dianggap duplikat v1.
+   * - Duplicate `create_file` / `present_files` untuk versi yang sama
+   *   tetap dedupe (satu kartu per versi per turn).
+   * - Dedupe scoped per emitter (per jawaban). Turn berikutnya membuat
+   *   BlockEmitter baru sehingga permintaan eksplisit bisa menampilkan
+   *   file lagi.
+   */
   emitAtomic(block: Block): void {
     if (block.type === "file") {
       const alreadyVisible = this.accum.some(
         (existing) =>
-          existing.type === "file" && existing.fileId === block.fileId,
+          existing.type === "file" &&
+          existing.fileId === block.fileId &&
+          existing.version === block.version,
       );
 
       if (alreadyVisible) return;
@@ -55,5 +69,14 @@ export class BlockEmitter {
 
   get blocks(): Block[] {
     return this.accum;
+  }
+
+  /**
+   * Phase 1 — jumlah blok publik yang sudah DIMULAI (termasuk atomic yang
+   * belum/tidak akan end). `blocks.length` hanya menghitung blok yang sudah
+   * end, sehingga tidak cocok untuk `beforeIndex` activity.
+   */
+  get startedCount(): number {
+    return this.nextIndex;
   }
 }

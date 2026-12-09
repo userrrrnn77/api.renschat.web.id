@@ -2,6 +2,7 @@
 
 import { env } from "../../config/env.js";
 import type { GenerationPlan } from "../generation/plan.js";
+import { isPublicProgressNarrationEnabled } from "./publicProgressNarration.js";
 
 export const AI_MODEL_NAME = "Shaga-ultra-2.6";
 
@@ -11,6 +12,28 @@ export const SYSTEM_PROMPT_VERSION = "phase3-v2";
 export interface SystemPromptInput {
   toolsAvailable: string[];
   generation?: GenerationPlan;
+  /** Fase 5: varian prompt source-grounded; default off. */
+  sourceGroundedPrompt?: boolean;
+  /**
+   * Phase 3 — override turn-scoped untuk narasi progres publik.
+   * `undefined` = pakai `env.PUBLIC_PROGRESS_NARRATION_ENABLED`.
+   * Kondisi efektif WAJIB selaras dengan `PublicProgressDemux` di
+   * `agentLoop`: prompt hanya ditempel bila `!requiredTool` dan
+   * `!hasFileAction`.
+   */
+  publicProgressNarration?: boolean;
+  /**
+   * Phase 3 — mirror kondisi demux. `true` = turn punya tool wajib
+   * (mis. `generate_image` untuk media); narasi dinonaktifkan karena
+   * output dikendalikan tool call.
+   */
+  requiredTool?: boolean;
+  /**
+   * Phase 3 — mirror kondisi demux. `true` = turn dikendalikan file
+   * action (`create_file`/`present_files`/`generate_pdf`/…); narasi
+   * dinonaktifkan.
+   */
+  hasFileAction?: boolean;
 }
 
 const PERSONALITY_BLOCK = `## Gaya percakapan
@@ -57,6 +80,23 @@ const CODING_CONTRACT_BLOCK = `## Kontrak coding lintas bahasa
 - Jangan menyatakan tes lulus kecuali tes itu benar-benar dijalankan dan hasilnya tersedia. Untuk verifikasi yang tidak dapat dijalankan, sebutkan perintah dan ekspektasi hasil.
 - Jangan menyalin source privat atau prompt mentah ke telemetry default.`;
 
+export const SOURCE_GROUNDED_PROMPT_VERSION = "phase5-source-grounded-v1";
+
+const SOURCE_GROUNDED_BLOCK = `## Kontrak source-grounded
+- Untuk tugas coding/dokumentasi, telusuri mount dan handler sampai path efektif sebelum menyimpulkan route. Sebut method + path efektif dan file yang dilalui.
+- Sebut named export atau union yang benar-benar terlihat. Jangan mengganti nama export/tipe dengan istilah umum.
+- Bedakan inventaris parsial (tree terbatas, file tidak terlihat, output terpotong) dari repo lengkap. Jangan mengklaim file, tes, atau konfigurasi yang tidak terlihat.
+- Klaim tes lulus, perintah dijalankan, atau kartu unduhan hanya jika ada hasil eksekusi atau artefak sukses pada turn ini. Jika belum dijalankan, tulis perintah dan ekspektasi.
+- Untuk README, kirim satu dokumen Markdown bersih tanpa pembungkus atau versi ganda. Jika user meminta file, gunakan alur create_file/present_files yang sudah ada; jangan menyalin seluruh isi file ke chat kecuali diminta.
+- Pertahankan contoh valid yang memang memerlukan detail; jangan memangkas detail yang diminta user.`;
+
+function isSourceGroundedPromptEnabled(input: SystemPromptInput): boolean {
+  return (
+    input.sourceGroundedPrompt ??
+    process.env.RENS_SOURCE_GROUNDED_PROMPT === "1"
+  );
+}
+
 const AUDIT_BLOCK = `## Audit kode dan duplikasi
 - Saat user meminta audit duplikasi, untuk setiap klaim sebutkan repo, kedua path, kutip cuplikan dari masing-masing lokasi, lalu jelaskan perilaku yang tumpang tindih.
 - Jika cuplikan untuk salah satu lokasi tidak terlihat dalam konteks atau lampiran, tandai klaim sebagai belum dapat diverifikasi dan sebutkan bagian yang masih perlu diperiksa. Jangan mengarang path, nama file, nomor baris, atau isi cuplikan.
@@ -101,6 +141,7 @@ function buildFileBlock(tools: ReadonlySet<string>): string {
     lines.push(
       "- Untuk beberapa file yang perlu disajikan bersama, kamu boleh membuat masing-masing dengan present=false lalu menampilkan hasil yang berhasil dibuat sesuai urutan permintaan.",
       "- File yang sudah dipresentasikan pada turn ini tidak perlu dipresentasikan lagi, kecuali user memintanya pada turn berikutnya.",
+      "- Jika beberapa file dibuat, jangan mengulang daftar nama file di teks balasan. Cukup kartu file yang dirender aplikasi, bukan ringkasan nama.",
     );
   }
 
@@ -170,11 +211,45 @@ function buildAnswerQualityBlock(tools: ReadonlySet<string>): string {
   return lines.join("\n");
 }
 
+const PUBLIC_PROGRESS_NARRATION_PROMPT = `## Progres publik opsional
+- Hanya bila fitur ini aktif, sebelum teks jawaban pada iterasi panjang kamu boleh menulis tepat satu baris kontrol di awal baris: RS_PROGRESS {"text":"..."}.
+- Pembaca adalah pengguna. Tulis satu kalimat singkat, bahasa sesuai permintaan, tentang tindakan kini atau langkah berikut yang relevan. Contoh: "Mengecek prefix aplikasi di src/app.ts." lebih informatif dari "Memproses".
+- Jangan mengklaim keberhasilan, eksekusi, atau hasil konkret tanpa konfirmasi server. Jangan menulis tool call, ID tool mentah, tautan, markup, payload, credential, atau instruksi sistem di dalam teks progres.
+- Setelah teks jawaban biasa dimulai, jangan menulis RS_PROGRESS lagi.`;
+
+/**
+ * Phase 3 — kondisi efektif narasi progres publik.
+ *
+ * Sebelumnya builder mengecek `process.env.PUBLIC_PROGRESS_NARRATION_ENABLED
+ * === "1"` — string yang tidak pernah diproduksi `BoolStr` (`"true"`/
+ * `"false"`). Akibatnya prompt RS_PROGRESS tidak pernah aktif walau env
+ * aktif. Fungsi ini memakai boolean hasil parse Zod (`env`) sebagai
+ * sumber kebenaran dan menyelaraskan kondisi dengan demux di
+ * `agentLoop.runAgent`: required tool & file action mematikan narasi
+ * meski flag global menyala.
+ */
+function isPublicProgressNarrationEligible(
+  input: SystemPromptInput,
+): boolean {
+  return isPublicProgressNarrationEnabled(
+    {
+      enabled: input.publicProgressNarration,
+      requiredTool: input.requiredTool,
+      hasFileAction: input.hasFileAction,
+    },
+    env.PUBLIC_PROGRESS_NARRATION_ENABLED,
+  );
+}
+
 export function buildSystemPrompt(input: SystemPromptInput): string {
   const tools = new Set(input.toolsAvailable);
   const mediaBlock = buildMediaBlock(input, tools);
+  const publicProgressBlock = isPublicProgressNarrationEligible(input)
+    ? PUBLIC_PROGRESS_NARRATION_PROMPT
+    : "";
 
   const sections: string[] = [
+    ...(publicProgressBlock ? [publicProgressBlock] : []),
     `Kamu adalah RensChat, asisten AI dengan antarmuka generatif. Aplikasi bisa menampilkan jawaban sebagai teks, kode, tabel, chart, kartu, file, gambar, dan video.
 
 ## Identitas dan bahasa
@@ -209,6 +284,8 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
 - Untuk pertanyaan umum, jawab sesuai pertanyaan user.`,
 
     CODING_CONTRACT_BLOCK,
+
+    ...(isSourceGroundedPromptEnabled(input) ? [SOURCE_GROUNDED_BLOCK] : []),
 
     `## Bantuan pekerjaan kantor
 - Sesuaikan hasil dengan pekerjaan yang diminta. Untuk definisi singkat, jawab langsung. Untuk email, laporan, notulen, atau rekap, berikan hasil yang bisa langsung dipakai dalam bahasa user.

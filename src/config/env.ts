@@ -270,6 +270,17 @@ export const EnvSchema = z
     DEEP_DIVE_MAX_TOTAL_PAGES: IntStr.positive().max(30).default(12),
 
     PERSONALITY_ENABLED: BoolStr.default(true),
+    // Phase 3 — opt-in structured dump preview untuk attachment teks
+    // yang melebihi budget. Default off agar perilaku lama dipertahankan.
+    DUMP_PREVIEW_ENABLED: BoolStr.default(false),
+    // Phase 4 — opt-in bounded evidence read sebelum model men-stream
+    // teks. Default off; hanya aktif bila DUMP_PREVIEW_ENABLED juga
+    // menghasilkan metadata cakupan parsial.
+    EVIDENCE_READ_ENABLED: BoolStr.default(false),
+
+    // Phase 1 — narasi progres publik opsional dari model. Default off
+    // pada rollout; turn tertentu bisa mengaktifkan lewat AgentInput.
+    PUBLIC_PROGRESS_NARRATION_ENABLED: BoolStr.default(false),
 
     // Limits
     MAX_TOOL_ITERATIONS: IntStr.positive().default(8),

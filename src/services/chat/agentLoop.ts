@@ -17,6 +17,16 @@ import {
   PublicStreamGate,
   type PublicGateFinishReason,
 } from "./publicStreamGate.js";
+import {
+  PublicProgressBudget,
+  PublicProgressDemux,
+  isPublicProgressNarrationEnabled,
+} from "./publicProgressNarration.js";
+import {
+  TurnActivityAccumulator,
+  type TurnActivity,
+  type ActivityCloseState,
+} from "./turnActivity.js";
 import type { ClarificationQuestion } from "../orchestrator/clarification.js";
 import {
   ClarificationTimeoutError,
@@ -42,6 +52,11 @@ import { makePublicLineFilter } from "./publicProse.js";
 import type { FileAction } from "./fileIntent.js";
 import { ZodError } from "zod";
 import { plannedName } from "./filePlan.js";
+import type { EvidenceCoverage } from "./contextBuilder.js";
+import {
+  AttachmentToolBudget,
+  isAttachmentEvidenceTool,
+} from "./attachmentToolBudget.js";
 
 export interface AgentCallbacks {
   onToolStart: (callId: string, name: string) => void;
@@ -93,7 +108,17 @@ export interface AgentInput {
   fileActionOverride?: FileActionOverride;
   /** Phase 3: allowlist source ids (w1, w2, …) for inline web citations. */
   webCitationIds?: ReadonlySet<string>;
+  /** Phase 1: aktifkan narasi progres publik opsional untuk turn ini. */
+  publicProgressNarration?: boolean;
+  /**
+   * Phase 4: metadata cakupan preview terstruktur. Hanya dipakai bila
+   * env.EVIDENCE_READ_ENABLED true. Tidak mengubah alur di luar flag.
+   */
+  evidenceCoverage?: EvidenceCoverage;
 }
+
+/** Phase 2 — penyebab truncated spesifik (aditif). */
+export type LimitReason = "tool_calls" | "output_tokens";
 
 export interface AgentResult {
   blocks: Block[];
@@ -105,6 +130,14 @@ export interface AgentResult {
   /** Kode error publik (PROVIDER_ERROR, RATE_LIMITED, dst). */
   errorCode?: string;
   endTurnByChoices: boolean;
+  /** Phase 2 — penyebab truncated spesifik bila diketahui. */
+  limitReason?: LimitReason;
+  /**
+   * Phase 2 — snapshot aktivitas terminal (thinking/tool/drafting) dengan
+   * `publicText`/`revision`/`totalDurationMs` yang sudah ditutup. Disimpan
+   * ke Message agar history/replay konsisten dengan SSE live.
+   */
+  activity?: TurnActivity[];
 }
 interface PartialToolCall {
   id?: string;
@@ -116,6 +149,171 @@ const MAX_ITER = env.MAX_TOOL_ITERATIONS;
 const MAX_ARG_REPAIR = 2;
 const CHARS_PER_TOKEN_ESTIMATE = 4;
 const SYNTHESIS_RESERVE_TOKENS = 1024;
+// Phase 4 — batas gabungan read untuk evidence tambahan per turn.
+const MAX_EVIDENCE_READ_CALLS = 2;
+
+interface EvidenceReadOutcome {
+  callsMade: number;
+  stillMissing: boolean;
+}
+
+async function readMissingEvidence(
+  input: AgentInput,
+  workingMessages: ChatMessage[],
+): Promise<EvidenceReadOutcome> {
+  const coverage = input.evidenceCoverage;
+  if (!coverage?.requiresRead) {
+    return { callsMade: 0, stillMissing: false };
+  }
+
+  const partialFiles = coverage.files.filter((f) =>
+    f.sections.some((s) => s.status !== "complete"),
+  );
+  if (partialFiles.length === 0) {
+    return { callsMade: 0, stillMissing: false };
+  }
+
+  const toolCtx: ToolContext = {
+    userId: input.userId,
+    sessionId: input.sessionId,
+    messageId: input.messageId,
+    abortSignal: input.signal,
+    emit: input.sseSend,
+    emitBlock: (b) => input.emitter.emitAtomic(b),
+    iteration: 0,
+    generation: input.generation,
+    askClarification: input.askClarification,
+  };
+
+  let callsMade = 0;
+  for (const fileCov of partialFiles) {
+    if (callsMade >= MAX_EVIDENCE_READ_CALLS) break;
+    if (input.signal.aborted) break;
+
+    const partialPaths = fileCov.sections
+      .filter((s) => s.status !== "complete")
+      .map((s) => s.path);
+    const queryText = partialPaths.join(" ") || fileCov.fileName;
+
+    const searchTool = getTool("search_attachment");
+    if (!searchTool) break;
+
+    const searchCallId = `ev-search-${callsMade}`;
+    input.callbacks.onToolStart(searchCallId, "search_attachment");
+    let searchRes: ToolResult;
+    try {
+      searchRes = await searchTool.run(
+        { query: queryText, fileId: fileCov.fileId, limit: 5 },
+        toolCtx,
+      );
+    } catch (err) {
+      const code = err instanceof Error ? err.name : "TOOL_ERROR";
+      searchRes = errorResult("TOOL_ERROR", code);
+    }
+    callsMade++;
+    input.callbacks.onToolEnd(
+      searchCallId,
+      searchRes.ok,
+      searchRes.ok ? "search_attachment ok" : "Operasi belum berhasil.",
+      searchRes.ok ? undefined : searchRes.errorCode,
+    );
+
+    if (input.signal.aborted) {
+      return { callsMade, stillMissing: true };
+    }
+
+    if (!searchRes.ok) {
+      workingMessages.push({
+        role: "system",
+        content: `Pencarian bukti tambahan untuk ${fileCov.fileName} gagal (${searchRes.errorCode ?? "UNKNOWN"}). Bagian yang belum terlihat: ${partialPaths.join(", ")}. Sampaikan batas ini dan minta user satu path/kutipan terkecil untuk melengkapi.`,
+      });
+      continue;
+    }
+
+    let hits: Array<{ idx: number; fileName?: string }> = [];
+    try {
+      const parsed = JSON.parse(searchRes.content) as {
+        hits?: Array<{ idx?: number; fileName?: string }>;
+      };
+      hits = (parsed.hits ?? []).filter(
+        (h): h is { idx: number; fileName?: string } =>
+          typeof h.idx === "number",
+      );
+    } catch {
+      hits = [];
+    }
+
+    if (hits.length === 0) {
+      workingMessages.push({
+        role: "system",
+        content: `Pencarian untuk ${partialPaths.join(", ")} di ${fileCov.fileName} tidak menemukan kutipan. Sampaikan batas ini dan minta user satu path/kutipan terkecil untuk melengkapi.`,
+      });
+      continue;
+    }
+
+    const uniqueFiles = new Set(
+      hits.map((h) => h.fileName ?? "").filter((n) => n.length > 0),
+    );
+    if (uniqueFiles.size > 1) {
+      workingMessages.push({
+        role: "system",
+        content: `Pencarian untuk ${partialPaths.join(", ")} cocok dengan beberapa file (${[...uniqueFiles].join(", ")}). Minta user nama path lengkap untuk memilih target sebelum menulis jawaban.`,
+      });
+      continue;
+    }
+
+    if (callsMade >= MAX_EVIDENCE_READ_CALLS) break;
+
+    const readTool = getTool("read_attachment");
+    if (!readTool) break;
+
+    const firstHit = hits[0];
+    if (!firstHit) break;
+
+    const readCallId = `ev-read-${callsMade}`;
+    input.callbacks.onToolStart(readCallId, "read_attachment");
+    let readRes: ToolResult;
+    try {
+      readRes = await readTool.run(
+        {
+          fileId: fileCov.fileId,
+          chunkIndex: firstHit.idx,
+          maxChars: 8000,
+        },
+        toolCtx,
+      );
+    } catch (err) {
+      const code = err instanceof Error ? err.name : "TOOL_ERROR";
+      readRes = errorResult("TOOL_ERROR", code);
+    }
+    callsMade++;
+    input.callbacks.onToolEnd(
+      readCallId,
+      readRes.ok,
+      readRes.ok ? "read_attachment ok" : "Operasi belum berhasil.",
+      readRes.ok ? undefined : readRes.errorCode,
+    );
+
+    if (input.signal.aborted) {
+      return { callsMade, stillMissing: true };
+    }
+
+    if (!readRes.ok) {
+      workingMessages.push({
+        role: "system",
+        content: `Pembacaan bukti dari ${fileCov.fileName} gagal (${readRes.errorCode ?? "UNKNOWN"}). Sampaikan batas ini dan minta user satu path/kutipan terkecil untuk melengkapi.`,
+      });
+      continue;
+    }
+
+    workingMessages.push({
+      role: "system",
+      content: `<evidence_read fileId="${fileCov.fileId}" chunkIndex="${firstHit.idx}" name="${fileCov.fileName}">\n${readRes.content}\n</evidence_read>`,
+    });
+  }
+
+  return { callsMade, stillMissing: callsMade === 0 };
+}
 const INSPECT_FAILED_NOTE =
   "Pembacaan ulang gambar dengan inspect_image belum berhasil. Jangan mengklaim sudah memeriksa gambar dengan alat. Sebutkan bagian yang belum terbaca, minta user bagian itu satu kali (crop area soal atau ketik opsi yang hilang), dan jangan memilih huruf secara spekulatif.";
 
@@ -317,10 +515,12 @@ function commandFailureCode(code: string | undefined): string {
 }
 
 export async function runAgent(input: AgentInput): Promise<AgentResult> {
+  const activity = new TurnActivityAccumulator({ send: input.sseSend });
   const deadline = AbortSignal.timeout(env.TURN_AGENT_TIMEOUT_MS);
   const signal = AbortSignal.any([input.signal, deadline]);
-  const result = await executeAgentLoop({ ...input, signal }).catch(
+  const result = await executeAgentLoop({ ...input, signal }, activity).catch(
     (err: unknown) => {
+      activity.closeAll("stopped");
       if (!deadline.aborted || input.signal.aborted) throw err;
       return {
         blocks: input.emitter.blocks,
@@ -331,6 +531,9 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
         errorCode: "JOB_TIMEOUT",
         error:
           "Waktu pemrosesan habis. Hasil yang sudah tersedia tetap ditampilkan.",
+        ...(activity.snapshot().length > 0
+          ? { activity: activity.snapshot() }
+          : {}),
       } satisfies AgentResult;
     },
   );
@@ -347,7 +550,27 @@ export async function runAgent(input: AgentInput): Promise<AgentResult> {
   return result;
 }
 
-async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
+async function executeAgentLoop(
+  input: AgentInput,
+  activity: TurnActivityAccumulator,
+): Promise<AgentResult> {
+  // Phase 2 — bungkus callback agar activity.upsert tercatat untuk setiap
+  // tool start/end, sambil tetap memanggil callback asli controller.
+  const innerCallbacks = input.callbacks;
+  const innerEmitter = input.emitter;
+  input = {
+    ...input,
+    callbacks: {
+      onToolStart: (callId, name) => {
+        activity.startTool(callId, name, innerEmitter.blocks.length);
+        innerCallbacks.onToolStart(callId, name);
+      },
+      onToolEnd: (callId, ok, summary, errorCode) => {
+        activity.endTool(callId, ok ? "done" : "failed");
+        innerCallbacks.onToolEnd(callId, ok, summary, errorCode);
+      },
+    },
+  };
   let remainingOutput = env.TURN_OUTPUT_TOKEN_BUDGET;
   const pendingFiles = new Set(input.requestedFileNames ?? []);
   const hasFilePlan = pendingFiles.size > 0;
@@ -369,13 +592,39 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
   let natural = false;
   let hadSuccessfulTool = false;
   let forcedSynthesis = false;
+  let limitReason: LimitReason | undefined;
+  // Phase 1 — batas pengulangan tool evidence lampiran per turn.
+  const attachmentBudget = new AttachmentToolBudget();
+  let attachmentRedirected = false;
+  let attachmentNoProgressIterations = 0;
   // Phase 5 — first-public-token latency measurement (across iterations).
   const turnStartedAt = performance.now();
   let turnFirstApprovedLogged = false;
+  const publicProgressBudget = new PublicProgressBudget();
 
   const workingMessages: ChatMessage[] = [...input.messages];
+
+  // Phase 2 — intent gabungan "analisis lampiran + hasilkan file".
+  // Saat create_file bersamaan dengan tool lampiran tersedia, biarkan
+  // model mengumpulkan bukti dulu; file-only dipaksa saat slot tindakan
+  // atau output menipis supaya create_file tetap punya kesempatan.
+  const ATTACHMENT_TOOL_NAMES = new Set([
+    "search_attachment",
+    "read_attachment",
+  ]);
+  const isCombinedFileIntent =
+    input.fileAction === "create_file" &&
+    input.tools.some((tool) => tool.function.name === "search_attachment");
+  let forcedFileOnly = false;
+
   let currentTools = input.fileAction
-    ? input.tools.filter((tool) => tool.function.name === input.fileAction)
+    ? isCombinedFileIntent
+      ? input.tools.filter(
+          (tool) =>
+            tool.function.name === input.fileAction ||
+            ATTACHMENT_TOOL_NAMES.has(tool.function.name),
+        )
+      : input.tools.filter((tool) => tool.function.name === input.fileAction)
     : input.tools;
 
   const fileBlockCountAtStart = emitter.blocks.filter(
@@ -384,9 +633,27 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
   const provider = getProvider();
 
+  // Phase 4 — bounded evidence read sebelum model men-stream teks
+  // spekulatif. Opt-in via env.EVIDENCE_READ_ENABLED; default off.
+  if (env.EVIDENCE_READ_ENABLED === true) {
+    try {
+      await readMissingEvidence(input, workingMessages);
+    } catch (err) {
+      logger.warn(
+        {
+          err,
+          runId: String(input.messageId),
+          sessionId: String(input.sessionId),
+        },
+        "evidence read failed; continuing without extra evidence",
+      );
+    }
+  }
+
   agentIterations: for (let iter = 0; iter < MAX_ITER; iter++) {
     if (remainingOutput <= 0) {
       truncated = true;
+      limitReason = "output_tokens";
       emitter.emitAtomic({
         type: "text",
         markdown:
@@ -435,10 +702,39 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       !hadSuccessfulTool &&
       !input.fileAction &&
       currentTools.some((t) => t.function.name === input.requiredMediaTool);
-    const requiredTool =
-      input.fileAction ??
-      (terminalFirstStep ? "run_command" : undefined) ??
-      (forceMediaTool ? input.requiredMediaTool : undefined);
+
+    // Phase 2 — reservasi satu slot tool untuk create_file pada intent
+    // gabungan. Hitung sisa dari limit aktual; kalau tinggal ≤1 slot
+    // atau output mendekati reserve, paksa file-only dan beri tahu
+    // model lewat system message.
+    if (
+      isCombinedFileIntent &&
+      !forcedFileOnly &&
+      (env.TURN_MAX_TOOL_CALLS - accumulatedToolCalls.length <= 1 ||
+        remainingOutput <= SYNTHESIS_RESERVE_TOKENS * 2)
+    ) {
+      forcedFileOnly = true;
+      currentTools = input.tools.filter(
+        (tool) => tool.function.name === input.fileAction,
+      );
+      workingMessages.push({
+        role: "system",
+        content:
+          "Slot tindakan hampir habis. Hentikan pencarian bukti dan panggil create_file sekarang dengan nama dan isi yang diminta. Jangan memanggil tool lain.",
+      });
+    }
+
+    const effectiveTools = forcedFileOnly
+      ? input.tools.filter((t) => t.function.name === input.fileAction)
+      : currentTools;
+
+    const requiredTool = forcedFileOnly
+      ? input.fileAction
+      : isCombinedFileIntent
+        ? undefined
+        : input.fileAction ??
+          (terminalFirstStep ? "run_command" : undefined) ??
+          (forceMediaTool ? input.requiredMediaTool : undefined);
     if (input.signal.aborted) {
       aborted = true;
       break;
@@ -564,6 +860,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     const toolCallAcc = new Map<number, PartialToolCall>();
     const thinking = createThinkingForwarder(input.sseSend, {
       enabled: env.SHOW_REASONING,
+      onStart: () =>
+        activity.startThinking(emitter.blocks.length),
+      onEnd: (id, state) => activity.endThinking(id, state),
     });
 
     let iterError: string | undefined;
@@ -582,13 +881,43 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       iterContent += chunk;
     });
 
+    // Phase 2 — satu keputusan efektif dengan `buildSystemPrompt`.
+    // Tanpa ini, prompt builder dan demux bisa berbeda pendapat soal
+    // override turn / requiredTool / fileAction, sehingga marker yang
+    // ditulis model tidak di-parse dan bocor ke jawaban.
+    // `requiredTool` di sini adalah NAMA tool (string) dari
+    // `input.requiredMediaTool` — bukan boolean. Kode lama memakai
+    // `!requiredTool` (coerce). Resolver bersama menerima boolean,
+    // jadi konversi eksplisit: keberadaan tool = narasi dimatikan.
+    const publicProgressEnabled = isPublicProgressNarrationEnabled(
+      {
+        enabled: input.publicProgressNarration,
+        requiredTool: requiredTool !== undefined,
+        hasFileAction: input.fileAction !== undefined,
+      },
+      env.PUBLIC_PROGRESS_NARRATION_ENABLED,
+    );
+    const progressDemux = new PublicProgressDemux({
+      enabled: publicProgressEnabled,
+      iteration: iter,
+      budget: publicProgressBudget,
+      onProgress: (text) => {
+        // Phase 2 — kalimat masuk ke entri aktivitas, bukan SSE terpisah.
+        // Server yang menentukan id/order/beforeIndex/revision.
+        activity.setNarration(text, emitter.blocks.length);
+      },
+      onAnswerChunk: (chunk) => {
+        gate.push(chunk);
+      },
+    });
+
     try {
       const stream = provider.streamCompletion({
         model: input.model,
         messages: workingMessages,
-        ...(currentTools.length > 0
+        ...(effectiveTools.length > 0
           ? {
-              tools: currentTools,
+              tools: effectiveTools,
               toolChoice: requiredTool
                 ? {
                     type: "function" as const,
@@ -631,7 +960,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
             firstContentOrToolSeen = true;
             thinking.end();
           }
-          gate.push(chunk.content);
+          progressDemux.push(chunk.content);
         }
 
         if (chunk.toolCalls) {
@@ -677,6 +1006,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       : iterError
         ? "error"
         : "done";
+    progressDemux.finalize(finishReason);
     gate.finalize(finishReason);
     parser.finish();
 
@@ -784,6 +1114,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     if (accumulatedToolCalls.length + calls.length > env.TURN_MAX_TOOL_CALLS) {
       truncated = true;
+      limitReason = "tool_calls";
       emitter.emitAtomic({
         type: "text",
         markdown:
@@ -835,6 +1166,7 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       }
 
       truncated = true;
+      limitReason = "output_tokens";
 
       if (calls.length > 0 || !hasPartialAnswer) {
         error = notice;
@@ -876,6 +1208,16 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     if (calls.length === 0) {
       if (input.fileAction) {
+        // Phase 2 — combined intent boleh berakhir dengan teks jika
+        // blok file sudah muncul (model menambahkan penjelasan setelah
+        // kartu). Untuk intent file-only tetap dianggap gagal.
+        const fileAlreadyPresent = emitter.blocks.some(
+          (b) => b.type === "file",
+        );
+        if (isCombinedFileIntent && fileAlreadyPresent) {
+          natural = true;
+          break;
+        }
         errorCode = "FILE_ACTION_INCOMPLETE";
         error =
           input.fileAction === "create_file"
@@ -904,7 +1246,15 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     if (
       input.fileAction &&
-      calls.some((call) => call.name !== input.fileAction)
+      calls.some(
+        (call) =>
+          call.name !== input.fileAction &&
+          !(
+            isCombinedFileIntent &&
+            !forcedFileOnly &&
+            ATTACHMENT_TOOL_NAMES.has(call.name)
+          ),
+      )
     ) {
       errorCode = "FILE_ACTION_INCOMPLETE";
       error = "Permintaan file belum berhasil diproses. Silakan coba lagi.";
@@ -926,6 +1276,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     let editMessage: string | undefined;
     const deferredNotes: string[] = [];
 
+    let batchHadAttachmentProposal = false;
+    let batchHadAttachmentProgress = false;
+
     for (const call of calls) {
       if (input.signal.aborted) {
         aborted = true;
@@ -940,15 +1293,66 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
       input.callbacks.onToolStart(call.id, call.name);
 
+      // Phase 1 — keputusan budget evidence lampiran SEBELUM dispatch,
+      // termasuk di dalam batch. Synthetic result menjaga pasangan
+      // assistant tool_call + tool result agar protokol provider tidak
+      // pecah ketika proposal diblok.
+      let attachmentBudgetResult: ToolResult | undefined;
+      let attachmentParsedArgs: Record<string, unknown> = {};
+      if (isAttachmentEvidenceTool(call.name)) {
+        batchHadAttachmentProposal = true;
+        try {
+          const parsedArgs = JSON.parse(call.args || "{}");
+          if (
+            parsedArgs &&
+            typeof parsedArgs === "object" &&
+            !Array.isArray(parsedArgs)
+          ) {
+            attachmentParsedArgs = parsedArgs as Record<string, unknown>;
+          }
+        } catch {
+          // biarkan alur normal melaporkan INVALID_JSON
+        }
+        if (attachmentRedirected) {
+          attachmentBudgetResult = errorResult(
+            "ATTACHMENT_BUDGET_EXHAUSTED",
+            "Tool lampiran sudah dihentikan untuk turn ini. Berikan jawaban akhir dari bukti yang ada; jika belum cukup, sebutkan batasnya.",
+          );
+        } else {
+          const proposal = attachmentBudget.shouldDispatch(
+            call.name,
+            attachmentParsedArgs,
+          );
+          if (!proposal.dispatched) {
+            const code =
+              proposal.reason === "budget-exhausted"
+                ? "ATTACHMENT_BUDGET_EXHAUSTED"
+                : proposal.reason === "invalid-args-repeat"
+                  ? "ATTACHMENT_ARGS_REPEAT_INVALID"
+                  : "ATTACHMENT_REPEAT_NO_PROGRESS";
+            const message =
+              proposal.reason === "budget-exhausted"
+                ? "Batas penggunaan search/read lampiran tercapai. Gunakan bukti yang ada atau minta user satu path/kutipan terkecil."
+                : proposal.reason === "invalid-args-repeat"
+                  ? "Argumen ini sebelumnya ditolak (ID/akses tidak valid). Jangan ulangi dengan argumen sama."
+                  : "Proposal ini sama dengan yang sudah dijalankan dan tidak menambah bukti baru. Gunakan hasil sebelumnya atau ubah pendekatan.";
+            attachmentBudgetResult = errorResult(code, message);
+          }
+        }
+      }
+
       const name = hasFilePlan ? plannedName(call.args) : undefined;
       const beforeBlocks = emitter.blocks.length;
       const tool = getTool(call.name);
       let toolResult: ToolResult;
 
       try {
-        if (
+        if (attachmentBudgetResult !== undefined) {
+          toolResult = attachmentBudgetResult;
+        } else if (
           hasFilePlan &&
-          (call.name !== "create_file" || !name || !pendingFiles.has(name))
+          (call.name !== "create_file" || !name || !pendingFiles.has(name)) &&
+          !(isCombinedFileIntent && ATTACHMENT_TOOL_NAMES.has(call.name))
         ) {
           toolResult = errorResult(
             "UNEXPECTED_FILE",
@@ -1122,7 +1526,11 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       ) {
         pendingFiles.delete(name);
       }
-      if (input.fileAction && !toolResult.ok) {
+      const isCombinedAttachmentFailure =
+        isCombinedFileIntent &&
+        !forcedFileOnly &&
+        ATTACHMENT_TOOL_NAMES.has(call.name);
+      if (input.fileAction && !toolResult.ok && !isCombinedAttachmentFailure) {
         fileActionFailed = true;
         if (
           call.name === "place_image_in_pdf" &&
@@ -1149,6 +1557,21 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
         toolResult.ok ? `${call.name} ok` : "Operasi belum berhasil.",
         toolResult.ok ? undefined : toolResult.errorCode,
       );
+
+      // Phase 1 — catat outcome untuk tracker budget. Hanya untuk
+      // dispatch nyata; blok (synthetic result) tidak dihitung attempt
+      // dan tidak menambah bukti.
+      if (
+        isAttachmentEvidenceTool(call.name) &&
+        attachmentBudgetResult === undefined
+      ) {
+        const outcome = attachmentBudget.record({
+          toolName: call.name,
+          args: attachmentParsedArgs,
+          result: toolResult,
+        });
+        if (outcome === "ok-hits") batchHadAttachmentProgress = true;
+      }
 
       // Phase 4: bounded inspection before the tool result is handed
       // back to the agent. Limits per-result context growth, tracks
@@ -1212,6 +1635,35 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
 
     if (aborted) break;
 
+    // Phase 1 — progres batch untuk ambang pengulangan. Batch dengan
+    // proposal lampiran tanpa bukti baru menaikkan streak; batch dengan
+    // ok-hits me-reset. Setelah dua iterasi beruntun tanpa kemajuan,
+    // arahkan iterasi ke sintesis/permintaan bukti dan buang tool
+    // lampiran agar model tidak terus memproposal ulang.
+    if (batchHadAttachmentProposal) {
+      if (batchHadAttachmentProgress) {
+        attachmentNoProgressIterations = 0;
+      } else {
+        attachmentNoProgressIterations += 1;
+      }
+      if (!attachmentRedirected && attachmentNoProgressIterations >= 2) {
+        attachmentRedirected = true;
+        currentTools = currentTools.filter(
+          (def) => !isAttachmentEvidenceTool(def.function.name),
+        );
+        workingMessages.push({
+          role: "system",
+          content:
+            "Search/read lampiran sudah dicoba tanpa kemajuan beruntun. Hentikan proposal tool lampiran. Berikan jawaban akhir dari bukti yang ada; jika belum cukup, sebutkan batas dan minta user satu path/kutipan terkecil.",
+        });
+        if (currentTools.length === 0) {
+          // Tidak ada tool lain; iterasi berikutnya akan menghasilkan
+          // teks final atau loop mencapai MAX_ITER.
+          forcedSynthesis = true;
+        }
+      }
+    }
+
     for (const note of new Set(deferredNotes)) {
       workingMessages.push({ role: "system", content: note });
     }
@@ -1224,6 +1676,17 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
       const presented = fileBlockCount > fileBlockCountAtStart;
 
       if (hasFilePlan && !fileActionFailed && pendingFiles.size > 0) continue;
+
+      // Phase 2 — combined intent boleh lanjut ke iterasi berikutnya
+      // setelah batch evidence-only tanpa file, selama masih ada ruang.
+      const evidenceOnlyBatch =
+        isCombinedFileIntent &&
+        !forcedFileOnly &&
+        !presented &&
+        !fileActionFailed &&
+        calls.some((call) => ATTACHMENT_TOOL_NAMES.has(call.name));
+      if (evidenceOnlyBatch && iter + 1 < MAX_ITER) continue;
+
       if (presented && !fileActionFailed) {
         natural = true;
       } else {
@@ -1254,6 +1717,15 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     });
   }
 
+  // Phase 2 — tutup semua aktivitas running dengan state sebenarnya;
+  // publicText terakhir tetap dipertahankan. Idempoten.
+  const closeState: ActivityCloseState = aborted
+    ? "stopped"
+    : error
+      ? "failed"
+      : "done";
+  activity.closeAll(closeState);
+
   return {
     blocks: emitter.blocks,
     toolCalls: accumulatedToolCalls,
@@ -1263,5 +1735,9 @@ async function executeAgentLoop(input: AgentInput): Promise<AgentResult> {
     ...(error !== undefined ? { error } : {}),
     ...(errorCode !== undefined ? { errorCode } : {}),
     endTurnByChoices,
+    ...(limitReason !== undefined ? { limitReason } : {}),
+    ...(activity.snapshot().length > 0
+      ? { activity: activity.snapshot() }
+      : {}),
   };
 }
