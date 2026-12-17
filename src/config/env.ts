@@ -60,7 +60,11 @@ export const EnvSchema = z
       .default("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
     MODEL_FAST: z.string().default("nvidia/nemotron-3.5-lightning-30b-a3b"),
     MODEL_SUMMARY: z.string().optional(),
-    MODEL_SAFETY: z.string().default("nvidia/nemotron-3.5-content-safety"),
+    MODEL_SAFETY: z
+      .string()
+      .trim()
+      .optional()
+      .transform((model) => model || "nvidia/nemotron-3.5-lightning-30b-a3b"),
 
     // Phase 7 — model fallback. Fallback hanya untuk error sementara
     // (429, 5xx, network) SEBELUM output terlihat. Deadline total
@@ -458,7 +462,9 @@ export const EnvSchema = z
     WORKSPACE_MAX_ACTIVE_PER_USER: IntStr.positive().default(5),
     // Scratch dibatasi per user dan global (byte).
     WORKSPACE_SCRATCH_USER_BYTES: IntStr.positive().default(64 * 1024 * 1024),
-    WORKSPACE_SCRATCH_GLOBAL_BYTES: IntStr.positive().default(2 * 1024 * 1024 * 1024),
+    WORKSPACE_SCRATCH_GLOBAL_BYTES: IntStr.positive().default(
+      2 * 1024 * 1024 * 1024,
+    ),
 
     // Phase 2 — file API & runner Bun terisolasi.
     // Batas per-file dan total workspace (fine-grained) di samping
@@ -471,7 +477,9 @@ export const EnvSchema = z
     // setelah image di-build (lihat scripts/build-runner-image.ts).
     WORKSPACE_RUN_ENABLED: BoolStr.default(false),
     WORKSPACE_RUN_IMAGE: z.string().min(1).default("renschat-bun-runner"),
-    WORKSPACE_RUN_TIMEOUT_MS: IntStr.positive().max(30 * 60_000).default(60_000),
+    WORKSPACE_RUN_TIMEOUT_MS: IntStr.positive()
+      .max(30 * 60_000)
+      .default(60_000),
     WORKSPACE_RUN_MAX_OUTPUT_BYTES: IntStr.positive().default(256 * 1024),
     WORKSPACE_RUN_MEMORY: z.string().min(1).default("512m"),
     WORKSPACE_RUN_CPUS: z.coerce.number().positive().default(1),
@@ -737,8 +745,7 @@ export const EnvSchema = z
       }
       const model = val.BROWSER_USE_MODEL.trim();
       const supported =
-        /^bu-/.test(model) ||
-        /^(openai|anthropic|google|groq):/.test(model);
+        /^bu-/.test(model) || /^(openai|anthropic|google|groq):/.test(model);
       if (!supported) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -764,10 +771,7 @@ export const EnvSchema = z
             path: ["BROWSER_USE_OPENAI_API_KEY"],
           });
         }
-        if (
-          !val.BROWSER_USE_OPENAI_BASE_URL &&
-          !val.OPENAI_API_KEY
-        ) {
+        if (!val.BROWSER_USE_OPENAI_BASE_URL && !val.OPENAI_API_KEY) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             message:
