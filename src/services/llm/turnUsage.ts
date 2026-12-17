@@ -133,6 +133,11 @@ export function metered(provider: LlmProvider): LlmProvider {
     },
   };
 }
+
+function usageModelId({ provider, model }: Call): string {
+  return model.startsWith(provider + "/") ? model : provider + "/" + model;
+}
+
 export function usageSummary(
   entries: Call[],
   tariffJson = process.env.LLM_USD_PER_MILLION,
@@ -160,7 +165,8 @@ export function usageSummary(
       estimated +=
         (entry.estPromptTokens ?? 0) + (entry.estCompletionTokens ?? 0);
     } else tokens += total;
-    const rate = rates[entry.provider + "/" + entry.model];
+    const rate =
+      rates[usageModelId(entry)] ?? rates[entry.provider + "/" + entry.model];
     if (
       input == null ||
       output == null ||
@@ -187,6 +193,6 @@ export function usageSummary(
     tokenSource,
     estimatedUsd: unpriced ? null : cost,
     unpricedCalls: unpriced,
-    models: [...new Set(entries.map((e) => e.provider + "/" + e.model))],
+    models: [...new Set(entries.map(usageModelId))],
   };
 }

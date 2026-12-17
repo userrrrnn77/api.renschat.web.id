@@ -23,6 +23,27 @@ export interface ToolContext {
    * tool yang butuh klarifikasi harus fallback ke perilaku lama.
    */
   askClarification?: (q: ClarificationQuestion) => Promise<string[]>;
+  /**
+   * Phase 5 — patch the current tool step's FE-visible detail fields.
+   * Bound by the agent loop to `activity.patchStep(\`tool:${callId}\`)`.
+   * Optional so tests that construct `ToolContext` inline keep working.
+   */
+  updateActivity?: (patch: {
+    subject?: string;
+    command?: string;
+    exitCode?: number | null;
+    output?: string;
+    jobId?: string;
+    jobStatus?:
+      | "queued"
+      | "running"
+      | "cancelling"
+      | "succeeded"
+      | "failed"
+      | "cancelled"
+      | "expired"
+      | "pending";
+  }) => void;
 }
 
 export interface ToolResult {
@@ -32,11 +53,20 @@ export interface ToolResult {
   content: string;
   /** Kalau true, giliran diakhiri setelah tool ini. */
   endTurn?: boolean;
+  /**
+   * Phase 3 — penutupan workspace eksplisit (terpisah dari endTurn /
+   * endTurnByChoices). Agent loop menutup tool step sekali, memblok call
+   * workspace sisa, lalu menjawab dengan `summary` deterministik.
+   */
+  workspaceStop?: {
+    reason: "pending" | "infra" | "limit";
+    summary: string;
+  };
 }
 
 export interface ToolDef {
   name: string;
-  kind: "ui" | "file" | "attachment" | "command" | "media" | "web";
+  kind: "ui" | "file" | "attachment" | "command" | "media" | "web" | "workspace";
   description: string;
   schema: z.ZodTypeAny;
   maxResultChars?: number;

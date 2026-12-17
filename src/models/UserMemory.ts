@@ -72,8 +72,6 @@ const userMemorySchema = new Schema<IUserMemory>(
   { timestamps: true },
 );
 
-userMemorySchema.index({ userId: 1 }, { unique: true });
-
 export const UserMemoryModel: Model<IUserMemory> =
   (mongoose.models.UserMemory as Model<IUserMemory>) ??
   mongoose.model<IUserMemory>("UserMemory", userMemorySchema);

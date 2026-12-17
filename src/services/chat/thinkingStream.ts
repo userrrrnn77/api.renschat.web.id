@@ -32,10 +32,19 @@ export function createThinkingForwarder(
 
   return {
     push(delta) {
-      if (!opts.enabled || ended || !delta || startedAt !== null) return;
-      startedAt = Date.now();
-      thinkingId = opts.onStart?.() ?? null;
-      send("thinking.delta", { delta: "…" });
+      // Phase 7b — teruskan isi reasoning asli. Provider nvidia
+      // (`nvidia.ts`/`openaiCompat.ts`) sudah memetakan
+      // `delta.reasoning_content ?? delta.reasoning` ke
+      // `NormalizedChunk.thinking`, dan agentLoop memanggil `push` dengan
+      // nilai itu. `onStart` hanya dipanggil sekali; tiap delta
+      // berikutnya tetap dikirim sebagai `thinking.delta` dengan isi
+      // asli, bukan literal "…".
+      if (!opts.enabled || ended || !delta) return;
+      if (startedAt === null) {
+        startedAt = Date.now();
+        thinkingId = opts.onStart?.() ?? null;
+      }
+      send("thinking.delta", { delta });
     },
     flush() {
       // The activity indicator is sent immediately.

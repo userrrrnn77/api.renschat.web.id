@@ -57,7 +57,13 @@ export async function createPending(
         if (!record || record.state === "aborted")
           throw new ClarificationAbortedError();
         const remaining = expiresAt.getTime() - Date.now();
-        if (remaining <= 0) throw new ClarificationTimeoutError();
+        if (remaining <= 0) {
+          await TurnQuestionModel.updateOne(
+            { ...filter, state: "waiting" },
+            { $set: { state: "aborted" } },
+          );
+          throw new ClarificationTimeoutError();
+        }
         await delay(Math.min(750, remaining), undefined, { signal });
       }
     } catch (err) {

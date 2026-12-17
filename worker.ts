@@ -13,6 +13,8 @@ import {
   startSkyvernWorkerLoop,
   stopSkyvernWorkerLoop,
 } from "./src/services/research/skyvernWorker.js";
+import { registerProjectVerifier } from "./src/services/workspace/saveToProject.js";
+import { ProjectModel } from "./src/models/Project.js";
 
 async function bootstrap(): Promise<void> {
   if (!env.WORKER_ENABLED) {
@@ -23,6 +25,9 @@ async function bootstrap(): Promise<void> {
   }
 
   await connectToDatabase();
+  registerProjectVerifier(async (userId, projectId) =>
+    Boolean(await ProjectModel.exists({ _id: projectId, userId })),
+  );
   await startWorker();
   startBrowserUseWorkerLoop();
   startSkyvernWorkerLoop();

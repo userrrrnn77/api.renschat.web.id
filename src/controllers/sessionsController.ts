@@ -17,6 +17,8 @@ import { parseObjectIdParam as parseSessionId } from "../utils/params.js";
 import { deleteFileDoc } from "../services/uploads/delete.js";
 import { makePublicLineFilter } from "../services/chat/publicProse.js";
 import { listToolNames } from "../services/tools/registry.js";
+import { closeWorkspace } from "../services/workspace/lifecycle.js";
+import { logger } from "../config/logger.js";
 
 // ─── Schemas ───────────────────────────────────────────────────────────────
 
@@ -364,6 +366,22 @@ export async function deleteSession(
     userId: getUserId(res),
   }).lean();
   if (!session) throw AppError.notFound();
+
+  // Phase 1 — tandai closing, hentikan pekerjaan terkait, dan cleanup
+  // workspace SEBELUM menghapus sesi. closeWorkspace idempoten; aman
+  // bila flag off atau workspace belum pernah dibuat (lazy create).
+  try {
+    await closeWorkspace({
+      sessionId: session._id,
+      reason: "session_deleted",
+      expectedUserId: session.userId,
+    });
+  } catch (err) {
+    logger.warn(
+      { err, sessionId: String(session._id) },
+      "workspace close on session delete failed",
+    );
+  }
 
   const files = await FileDocModel.find({ sessionId: session._id })
     .select({ _id: 1 })

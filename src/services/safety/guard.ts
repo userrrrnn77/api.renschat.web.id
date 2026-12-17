@@ -649,6 +649,8 @@ export async function checkSafety(
           err instanceof Error && err.name === "UpstreamError";
         logger.warn(
           {
+            model: env.MODEL_SAFETY,
+            classifierKind,
             windowIndex: i,
             attempt,
             errName: err instanceof Error ? err.name : "unknown",

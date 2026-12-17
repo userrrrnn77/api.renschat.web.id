@@ -44,7 +44,7 @@ export type FileTaskDecision =
     };
 
 const FILE_NAME_PATTERN =
-  /[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|mjs|cjs|pdf|png|jpe?g|webp|gif|md|json|csv|xlsx?|docx?|pptx?|py|java|go|rb|rs|css|html?|txt|zip|rar|7z)/gi;
+  /[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|mjs|cjs|pdf|png|jpe?g|webp|gif|md|json|csv|xlsx?|docx?|pptx?|py|java|go|rb|rs|css|html?|txt|zip|rar|7z)(?![\w/-]|\.[\w-])/gi;
 
 const ACTION_PATTERN =
   /\b(cari|telusuri|cek|periksa|analisis|analisa|kenapa|mengapa|bagaimana|baca|ringkas|rangkum|jelaskan|temukan|lacak|debug|trace|review|find|search|check|why|how|summarize|explain|inspect|audit|fix|perbaiki|ubah|edit|revisi|buat|bikin|generate|create|extract|ekstrak|compare|bandingkan|validasi|validate|test|uji|lihat|tunjukkan|show)\b/i;

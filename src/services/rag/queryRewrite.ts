@@ -1,9 +1,30 @@
 // backend/src/services/rag/queryRewrite.ts
 //
 // Phase 5 — resolusi rujukan follow-up pendek. Fungsi murni dipisah dari
-// resolver DB agar bisa diuji offline. `resolveFollowUp` hanya mengenali
-// pola ordinal yang sempit; selebihnya mengembalikan null (retriever
-// jatuh ke perilaku lama).
+// resolver DB agar bisa diuji offline.
+//
+// Fase 4 — BATASAN EKSPLISIT (didokumentasikan, bukan bug):
+//
+// 1. Yang DIKENALI hanya:
+//    • ordinal eksplisit: "yang pertama/kedua/ketiga", "first/second/
+//      third", "versi pertama/kedua/ketiga";
+//    • deictic pendek: "yang ini/tadi/itu", "this one/that one"
+//      (diperlakukan sebagai item terakhir).
+//    • Syarat: panjang query <= 40 char, ada riwayat user dengan >= 2
+//      attachment valid.
+//
+// 2. Yang TIDAK DIKENALI (jatuh ke query asli):
+//    • rujukan atribut: "yang tadi tentang auth", "file yang menyebut
+//      config", "yang lebih panjang", "yang isinya JSON";
+//    • rujukan generik: "yang saya upload tadi", "file terakhir";
+//    • rujukan lintas turn ke nama file yang sudah disebut di teks
+//      assistant (resolver hanya melihat `attachmentIds`, bukan teks);
+//    • query panjang (> 40 char) yang secara semantik masih ordinal.
+//
+// 3. Bila butuh cakupan lebih luas (mis. "file tentang X"), solusinya
+//    adalah LLM-based rewrite — di luar scope fase 4 karena perlu
+//    evaluasi biaya/latensi/akurasi offline sebelum dinyalakan.
+//    Sampai itu terbukti, batasan di atas berlaku.
 import { Types } from "mongoose";
 import { FileDocModel } from "../../models/FileDoc.js";
 import { logger } from "../../config/logger.js";

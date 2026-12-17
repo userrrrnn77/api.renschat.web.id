@@ -171,10 +171,10 @@ Dua newline mengakhiri event. Nama event dan bentuk `data`:
 ### 3.1 `message.start`
 
 ```json
-{ "messageId": string, "sessionId": string }
+{ "messageId": string, "userMessageId": string, "sessionId": string }
 ```
 
-Selalu event pertama setelah respons 200. `messageId` dipakai untuk `message.end` dan korelasi.
+Selalu event pertama setelah respons 200. `messageId` dipakai untuk `message.end` dan korelasi; `userMessageId` menunjuk pesan user yang memicu turn; `sessionId` adalah sesi aktif.
 
 ### 3.2 `block.start`
 
@@ -214,7 +214,7 @@ Model akan memanggil tool `name`. Dikirim sebelum `block.start` blok yang dihasi
 { "callId": string, "ok": boolean, "summary": string }
 ```
 
-Tool selesai. `summary` adalah ringkasan singkat (bisa berupa pesan error jika `ok: false`). Blok yang dihasilkan tool dikirim **setelah** `tool.end` untuk atomik, **sebelum** `tool.end` untuk streaming — tapi karena semua tool menghasilkan blok atomik, urutan yang berlaku adalah `tool.start` → `block.start` → `block.end` → `tool.end`.
+Tool selesai. `summary` adalah ringkasan singkat (bisa berupa pesan error jika `ok: false`). Untuk blok atomik yang dihasilkan tool, urutan SSE yang berlaku adalah `tool.start` → `block.start` → `block.end` → `tool.end`. Jangan menulis urutan linear `block.start` → `block.end` lalu `tool.start`/`tool.end`.
 
 ### 3.7 `media.progress`
 
@@ -239,10 +239,17 @@ Dikirim sekali di giliran pertama (saat judul sesi dibuat otomatis). Bisa muncul
 ### 3.9 `message.end`
 
 ```json
-{ "messageId": string, "status": "done" | "aborted" | "error", "usage": Usage | null }
+{
+  "messageId": string,
+  "status": "done" | "aborted" | "error",
+  "usage": Usage | null,
+  "truncated"?: true,
+  "limitReason"?: string,
+  "webSources"?: Array<WebSource>
+}
 ```
 
-Event penutup. `status`:
+Event penutup. Dikirim tepat sekali per turn. `status`:
 
 - `done` — giliran selesai normal.
 - `aborted` — klien memutus koneksi di tengah stream; backend membatalkan permintaan ke model dan menyimpan status.
@@ -258,18 +265,134 @@ Event penutup. `status`:
 
 Dikirim sebelum `message.end` bila ada error setelah streaming dimulai. `code` yang umum: `STREAM_ERROR` (error dari upstream), atau `code` dari `AppError` (`BAD_REQUEST`, `NOT_FOUND`, dll.) bila error terjadi di server. Kode media yang bisa muncul di sini: lihat §9.2.
 
+### 3.11 `status`
+
+```json
+{ "phase": string }
+```
+
+Status fase turn yang dikirim ad-hoc, di luar transisi internal coordinator. Backend saat ini mengirim `phase: "checking_safety"` sebelum menunggu classifier keamanan (termasuk setelah klarifikasi selesai). `checking_safety` **bukan** fase di enum `Phase` coordinator; event `status` tidak membuat transisi phase internal. Fase internal tetap digantikan oleh transisi berikutnya pada jalur aman, atau oleh blok outcome safety + `message.end` pada jalur refusal/error/timeout/abort. Klien harus memperlakukan `phase` sebagai string (jangan mengasumsikan enum tertutup) dan **tidak** menutup stream saat menerima event ini.
+
+### 3.12 `clarification.needed`
+
+```json
+{
+  "questionId": string,
+  "question": string,
+  "multi": boolean,
+  "options": Array<{ "label": string, "value"?: string }>,
+  "timeoutMs": number
+}
+```
+
+Dikirim saat coordinator masuk `CLARIFYING` dan menunggu jawaban user. `timeoutMs` adalah batas waktu klarifikasi.
+
+### 3.13 `clarification.resolved`
+
+```json
+{ "questionId": string, "answer": string[] }
+```
+
+Dikirim setelah klarifikasi terjawab (`resolvePending` mengembalikan `ok`). `answer` adalah array nilai opsi yang dipilih. Field tambahan di luar `questionId` dan `answer` bukan bagian kontrak; klien wajib mengabaikannya.
+
+### 3.14 `webSources`
+
+```json
+{ "webSources": Array<WebSource> }
+```
+
+Sumber web yang dipakai turn. Array ini identik dengan `message.end.webSources` (bila tidak kosong): `sendEnd` di `messagesController.ts` meneruskan `RunTurnResult["webSources"]` ke kedua tempat. Bentuk elemen `WebSource` mengikuti definisi tipe pada `RunTurnResult` di backend; tidak dijabarkan di sini karena definisi tipenya tidak tersedia pada konteks yang di-present.
+
+### 3.15 `research.progress`
+
+```json
+{
+  "type": "research.progress",
+  "runId": string,
+  "sessionId": string,
+  "taskTitle": string,
+  "locale": "id" | "en",
+  "revision": number,
+  "sequence": number,
+  "state": "running" | "done" | "failed" | "skipped" | "cancelled",
+  "currentLabel": string | null,
+  "steps": Array<{
+    "stepId": string,
+    "revision": number,
+    "index": number,
+    "label": string,
+    "state": "pending" | "running" | "done" | "failed" | "skipped",
+    "parentStepId"?: string
+  }>,
+  "timestamp": string
+}
+```
+
+Progres riset/DeepResearch. `steps` berisi langkah berurutan; `currentLabel` boleh `null`.
+
+### 3.16 `sources`
+
+```json
+{ "sources": Array<Source> }
+```
+
+Sumber retrieval yang dikirim dari cache/hasil retrieval, mis. jalur cache-hit coordinator: `sseSend("sources", { sources: cached.sources })`. Bentuk elemen `Source` mengikuti tipe sumber retrieval yang disimpan pada hasil turn; tidak dijabarkan di sini karena definisi tipenya tidak tersedia pada konteks yang di-present.
+
+### 3.17 `thinking.delta` (legacy)
+
+```json
+{ "delta": string }
+```
+
+Potongan teks thinking. Kanal narasi kanonik saat ini adalah
+`activity.upsert` (§3.19) dengan `kind: "thinking"`, `state`,
+`publicText`, `revision`, dan `durationMs`. `thinking.delta` hanya
+dipertahankan sebagai kanal legacy untuk klien yang belum beralih.
+Implementasi referensi menandai pesan dengan `activitySource: "server"`
+setelah menerima `activity.upsert` dan mengabaikan `thinking.delta`
+berikutnya untuk pesan tersebut (lihat `src/store/chatStore.ts`
+`handleEvent`). Payload `{"delta":"..."}` yang hanya berisi literal
+`"..."` menandakan server belum meneruskan isi reasoning yang benar
+dan bukan bagian kontrak yang diharapkan.
+
+### 3.18 `thinking.end` (legacy)
+
+```json
+{ "durationMs": number }
+```
+
+Menandai selesainya thinking. `durationMs` adalah durasi thinking yang
+baru selesai; nilai `0` dapat muncul bila server memakai
+`activity.upsert` sebagai kanal utama dan `thinking.end` hanya dikirim
+sebagai penutup pasangan legacy. Sumber kebenaran durasi adalah
+`activity.upsert` dengan state terminal (`done`/`failed`/`stopped`) yang
+memuat `durationMs` (per entri) atau `totalDurationMs` (snapshot
+terminal). Klien yang hanya memakai `activity.upsert` tidak perlu
+menunggu `thinking.end`.
+
 ## 4. Urutan `index`
 
 `index` monoton naik di dalam satu turn, dimulai dari `0`. Urutan `index` = urutan tampil di UI. Tidak ada gap.
 
-### 3.8 `activity.upsert` (termasuk progres publik)
+### 4.1 Invariant urutan event
 
-Kontrak kanonik Phase 2: satu entri aktivitas per langkah, memuat
-`publicText?` + `revision?` bila model mempublikasikan kalimat progres.
-Server yang menentukan `id`, `order`, `beforeIndex`, `revision`, waktu,
-dan `state`. Model hanya memberi kalimat lewat record `RS_PROGRESS` di
-awal baris (lihat Phase 1); server memvalidasi lalu memanggil
+- `message.end` dikirim tepat sekali per turn.
+- `tool.start` dan `tool.end` selalu berpasangan: setiap `tool.start` dengan `callId` yang sama diikuti tepat satu `tool.end`, dan tidak ada `tool.end` tanpa `tool.start`.
+- `block.start` dan `block.end` selalu berpasangan: setiap `block.start` untuk `index` tertentu diikuti tepat satu `block.end` untuk `index` yang sama. `block.delta` hanya boleh muncul di antara pasangan tersebut dan hanya untuk `text`/`code`.
+
+### 3.19 `activity.upsert` (termasuk progres publik)
+
+Satu entri aktivitas per langkah. Server menentukan `id`, `order`,
+`beforeIndex`, `kind`, `state`, dan waktu. `toolName?` diisi untuk
+`kind: "tool"`. `durationMs?` diisi saat state menjadi terminal
+(`done`/`failed`/`stopped`). `publicText?` + `revision?` diisi bila
+model mempublikasikan kalimat progres (lewat record `RS_PROGRESS` di
+awal baris); server memvalidasi lalu memanggil
 `TurnActivityAccumulator.setNarration(text, publicStarted)`.
+`totalDurationMs?` hanya diisi pada snapshot terminal.
+
+Enum: `kind ∈ {"thinking","tool","drafting"}`,
+`state ∈ {"running","done","failed","stopped"}`.
 
 ```json
 {
@@ -281,6 +404,21 @@ awal baris (lihat Phase 1); server memvalidasi lalu memanggil
   "publicText": "Mengecek prefix aplikasi di src/app.ts.",
   "revision": 0
 }
+```
+
+Contoh tool selesai:
+
+```json
+{
+  "id": "tool:call-ea1a77de-0937-416b-940e-a9419e6463fd",
+  "order": 1,
+  "beforeIndex": 0,
+  "kind": "tool",
+  "toolName": "render_table",
+  "state": "done",
+  "durationMs": 1240
+}
+```
 
 ## 5. Block atomik
 
@@ -712,3 +850,34 @@ Hanya diekspos saat `plan.videoEngine === "python"` (jalur gratis, atau donatur 
 
 - `GET /api/me/preferences` → `{ personality: { mode: "auto" | "serious" | "casual" | "playful", note?: string } }`
 - `PUT /api/me/preferences` → Body: `{ personality: { mode: string, note?: string } }` (maks 300 char). Mengembalikan objek yang sama.
+
+## 12. Replay stream
+
+Event turn disimpan berurutan dengan `seq` monoton. Replay tidak boleh menyaring tipe event menjadi hanya `run.status`/`research.progress`; replay harus mengembalikan semua tipe event yang tersimpan, termasuk `block.delta`, `block.start`, `block.end`, `tool.start`, `tool.end`, `status`, `clarification.needed`, `clarification.resolved`, `webSources`, `research.progress`, `sources`, `thinking.delta`, `thinking.end`, `activity.upsert`, `media.progress`, `title`, `error`, dan `message.end` bila tersimpan.
+
+Klien melanjutkan replay lewat header `Last-Event-ID` atau query `?after=<seq>`. Server mengirim event dengan `seq > after` secara berurutan. Setiap event replay memakai format SSE `id: <seq>`, `event: <type>`, dan `data` envelope. Sejak Phase 7b, frame **live** (bukan hanya replay) juga membawa `id: <seq>` yang sama dengan urutan `appendTurnEvent` pada receipt, sehingga `Last-Event-ID` frontend terisi saat live. Frame tanpa receipt (`runKey` tidak ada) tetap tidak membawa `id`; klien harus jatuh ke pair recovery.
+
+```json
+{
+  "runId": string,
+  "sessionId": string,
+  "sequence": number,
+  "timestamp": string,
+  "type": string,
+  "payload": unknown
+}
+```
+
+`payload` adalah data asli event. `block.delta` dan tipe lain yang tersimpan wajib ikut pada replay.
+
+Klien yang parser SSE-nya tidak meneruskan field `id` harus melacak `sequence` dari envelope `payload` dan mengirimkannya lewat `?after=` pada request berikutnya; `Last-Event-ID` hanya efektif bila klien meneruskan `id` dari frame SSE.
+
+Catatan implementasi: `replayTurn` di `messagesController.ts` memetakan
+setiap event tersimpan memakai `type` dan `payload` aslinya
+(`raw.type ?? "run.status"`; `raw.type ? raw.payload : { state: raw.state }`).
+Fallback `run.status` hanya dipakai untuk transisi state internal yang
+tidak menyertakan `type`. Dengan begitu `block.delta` dan tipe lain pada
+§3 ikut terpulihkan lewat replay. Rekaman `scripts/recordSse.ts` di §8
+diambil sebelum `userMessageId` ditambahkan ke `message.start`; rekaman
+dibiarkan apa adanya sebagai bukti historis, sedangkan kontrak saat ini
+selalu menyertakan `userMessageId` sesuai §3.1.

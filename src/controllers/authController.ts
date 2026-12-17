@@ -28,6 +28,9 @@ import {
   verifyIdToken,
   linkOrCreateUser,
 } from "../services/auth/google.js";
+import { closeAllForUser } from "../services/workspace/lifecycle.js";
+import { logger } from "../config/logger.js";
+import { Types } from "mongoose";
 
 const RegisterBody = z.object({
   email: z.string().email().toLowerCase().trim(),
@@ -148,6 +151,23 @@ export async function logout(req: Request, res: Response): Promise<void> {
       const payload = await verifyAccessToken(token);
       if (payload.legacy !== true) {
         await revokeSession(payload.sid, "user_logout");
+        // Phase 1 — SCOPE logout = SELURUH AKUN untuk workspace.
+        //
+        // Implementasi logout existing bersifat per-auth-session, dan
+        // Workspace dikunci oleh (userId, sessionId) — bukan auth-sid.
+        // Pemetaan auth-session → chat-session tidak disimpan, jadi
+        // tidak mungkin memilah workspace mana yang "milik" auth
+        // session yang sedang logout. Sebagai gantinya, SEMUA workspace
+        // aktif milik user ditutup. Bila scope per-auth-session
+        // dibutuhkan di fase berikutnya, tambahkan field
+        // `authSessionId` ke Workspace dan isi saat lazy create.
+        if (env.WORKSPACE_ENABLED && Types.ObjectId.isValid(payload.sub)) {
+          try {
+            await closeAllForUser(new Types.ObjectId(payload.sub), "logout");
+          } catch (err) {
+            logger.warn({ err }, "closeAllForUser on logout failed");
+          }
+        }
       }
     } catch {
       // best-effort revocation
@@ -160,6 +180,14 @@ export async function logout(req: Request, res: Response): Promise<void> {
 export async function logoutAll(_req: Request, res: Response): Promise<void> {
   const userId = getUserId(res);
   await revokeAllForUser(userId, "user_logout_all");
+  // Phase 1 — logoutAll secara eksplisit menutup seluruh workspace user.
+  if (env.WORKSPACE_ENABLED) {
+    try {
+      await closeAllForUser(userId, "logout");
+    } catch (err) {
+      logger.warn({ err }, "closeAllForUser on logoutAll failed");
+    }
+  }
   clearAuthCookies(res);
   res.status(204).end();
 }

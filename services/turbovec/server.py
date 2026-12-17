@@ -266,7 +266,9 @@ class TurboVecService:
         )
         if _HAS_TURBOVEC:
             try:  # optional 4-bit approximate index
-                shard.tq_index = turbovec.Index(shard.vectors)  # type: ignore[attr-defined]
+                index = turbovec.TurboQuantIndex(dim=shard.dim, bit_width=4)
+                index.add(shard.vectors)
+                shard.tq_index = index
             except Exception as e:  # noqa: BLE001
                 _log({"warn": "turbovec_index_failed", "err": str(e)}, "fallback to exact cosine")
                 shard.tq_index = None
@@ -575,12 +577,16 @@ class TurboVecService:
             # when a 4-bit quantized index is available).
             if shard.tq_index is not None:
                 try:  # pragma: no cover — turbovec optional
-                    hits = shard.tq_index.search(query, per_file_k)
-                    for cid, sim in hits:
-                        pos = shard.chunk_ids.index(cid)
-                        candidates.append(
-                            (float(sim), fid, int(shard.idx[pos]), str(cid))
+                    # TurboVec 1.1.2 returns scores and insertion positions per query.
+                    sims, positions = shard.tq_index.search(query[None, :], per_file_k)
+                    hits = []
+                    for sim, pos in zip(sims[0], positions[0], strict=True):
+                        if not 0 <= pos < len(shard.chunk_ids):
+                            raise ValueError("invalid TurboVec position")
+                        hits.append(
+                            (float(sim), fid, int(shard.idx[pos]), shard.chunk_ids[pos])
                         )
+                    candidates.extend(hits)
                     continue
                 except Exception as e:  # noqa: BLE001
                     _log(

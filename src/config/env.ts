@@ -70,6 +70,14 @@ export const EnvSchema = z
     FALLBACK_MODELS: z.string().default(""),
     FALLBACK_MAX_ATTEMPTS: IntStr.positive().max(5).default(2),
     FALLBACK_DEADLINE_MS: IntStr.positive().default(60_000),
+    // Phase 4 — deadline stream provider. First-response berlaku sampai
+    // delta semantik pertama; idle dihitung dari delta semantik terakhir.
+    // Nilai default sama dengan konstanta lama; yang berubah adalah apa
+    // yang dihitung sebagai "kemajuan", bukan angkanya.
+    LLM_FIRST_RESPONSE_TIMEOUT_MS: IntStr.positive()
+      .max(900_000)
+      .default(240_000),
+    LLM_IDLE_TIMEOUT_MS: IntStr.positive().max(900_000).default(120_000),
     // Capability lists. Kosong = model support semua capability.
     LLM_TOOL_MODELS: z.string().default(""),
     LLM_VISION_MODELS: z.string().default(""),
@@ -438,6 +446,66 @@ export const EnvSchema = z
 
     // Worker lokal (Phase 12)
     WORKER_ENABLED: BoolStr.default(false),
+
+    // Workspace lifecycle (Phase 1)
+    WORKSPACE_ENABLED: BoolStr.default(false),
+    WORKSPACE_ROOT: z.string().min(1).default("/var/renschat/workspaces"),
+    WORKSPACE_IDLE_TTL_MS: IntStr.positive().default(20 * 60 * 1000),
+    WORKSPACE_HARD_TTL_MS: IntStr.positive().default(2 * 60 * 60 * 1000),
+    WORKSPACE_REAPER_INTERVAL_MS: IntStr.positive().default(5 * 60 * 1000),
+    WORKSPACE_HEARTBEAT_STALE_MS: IntStr.positive().default(60 * 1000),
+    // Kuota run terpisah dari jumlah workspace idle.
+    WORKSPACE_MAX_ACTIVE_PER_USER: IntStr.positive().default(5),
+    // Scratch dibatasi per user dan global (byte).
+    WORKSPACE_SCRATCH_USER_BYTES: IntStr.positive().default(64 * 1024 * 1024),
+    WORKSPACE_SCRATCH_GLOBAL_BYTES: IntStr.positive().default(2 * 1024 * 1024 * 1024),
+
+    // Phase 2 — file API & runner Bun terisolasi.
+    // Batas per-file dan total workspace (fine-grained) di samping
+    // kuota scratch per-user/global di atas.
+    WORKSPACE_FILE_MAX_BYTES: IntStr.positive().default(1024 * 1024),
+    WORKSPACE_FILE_MAX_COUNT: IntStr.positive().default(500),
+    WORKSPACE_FILE_TOTAL_BYTES: IntStr.positive().default(32 * 1024 * 1024),
+    WORKSPACE_DIFF_MAX_BYTES: IntStr.positive().default(64 * 1024),
+    // Runner (Bun/TypeScript). Default mati; harus diaktifkan eksplisit
+    // setelah image di-build (lihat scripts/build-runner-image.ts).
+    WORKSPACE_RUN_ENABLED: BoolStr.default(false),
+    WORKSPACE_RUN_IMAGE: z.string().min(1).default("renschat-bun-runner"),
+    WORKSPACE_RUN_TIMEOUT_MS: IntStr.positive().max(30 * 60_000).default(60_000),
+    WORKSPACE_RUN_MAX_OUTPUT_BYTES: IntStr.positive().default(256 * 1024),
+    WORKSPACE_RUN_MEMORY: z.string().min(1).default("512m"),
+    WORKSPACE_RUN_CPUS: z.coerce.number().positive().default(1),
+    WORKSPACE_RUN_PIDS: IntStr.positive().default(128),
+    // Default 1 run global pada VPS.
+    WORKSPACE_RUN_GLOBAL_CONCURRENCY: IntStr.positive().max(16).default(1),
+    // Phase 2 — tool gate independen dari lifecycle/runner. Sudah dibaca
+    // src/services/tools/workspace.ts (flags().WORKSPACE_TOOLS_ENABLED)
+    // tetapi belum ada di schema sehingga selalu undefined. Default true
+    // mempertahankan perilaku Phase 1.
+    WORKSPACE_TOOLS_ENABLED: BoolStr.default(true),
+    // Phase 2 — job queue & lease. Lease > heartbeat agar satu miss
+    // tidak langsung meng- orphan job. Polling 750 ms supaya jobId
+    // yang diadvertise tool `workspace_check` cepat naik ke running.
+    WORKSPACE_JOB_LEASE_MS: IntStr.positive().default(30_000),
+    WORKSPACE_JOB_HEARTBEAT_MS: IntStr.positive().default(3_000),
+    WORKSPACE_JOB_POLL_MS: IntStr.positive().default(750),
+    // Retensi output tersimpan. Runner tetap drain penuh; yang dibatasi
+    // hanya copy yang disimpan ke stdout/stderr/logs.
+    WORKSPACE_JOB_LOG_BYTES: IntStr.positive()
+      .max(4 * 1024 * 1024)
+      .default(64 * 1024),
+    WORKSPACE_JOB_LOG_ENTRIES: IntStr.positive().max(2000).default(200),
+    // Batas antrean: queued yang menunggu > ini expired tanpa replay.
+    // Bound efektif = min(nilai ini, hardExpiresAt - queuedAt).
+    WORKSPACE_JOB_QUEUE_MAX_WAIT_MS: IntStr.positive()
+      .max(60 * 60 * 1000)
+      .default(120_000),
+    // Backstop recovery di proses API. Berjalan juga saat WORKER_ENABLED
+    // = true supaya worker yang mati tidak ikut mematikan satu-satunya
+    // recovery. Claim atomik → aman untuk multi-replica.
+    WORKSPACE_JOB_RECOVERY_INTERVAL_MS: IntStr.positive()
+      .max(5 * 60_000)
+      .default(15_000),
     WORKER_ID: z.string().min(1).optional(),
     WORKER_LEASE_MS: IntStr.positive().default(90_000),
     WORKER_HEARTBEAT_MS: IntStr.positive().default(30_000),

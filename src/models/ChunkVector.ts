@@ -32,7 +32,6 @@ const chunkVectorSchema = new Schema<IChunkVector>(
   { timestamps: true },
 );
 
-chunkVectorSchema.index({ chunkId: 1 }, { unique: true });
 chunkVectorSchema.index({
   sessionId: 1,
   embeddingModel: 1,

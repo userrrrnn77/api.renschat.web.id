@@ -21,6 +21,11 @@ import {
 } from "../chat/contextBuilder.js";
 import { generateTitle } from "../chat/titler.js";
 import { buildToolDefinitions, getTool, listTools } from "../tools/index.js";
+import {
+  detectWorkspaceIntent,
+  isWorkspaceCheckEnabled,
+  isWorkspaceToolsEnabled,
+} from "../tools/workspace.js";
 import { createAspectResolver } from "../generation/mediaAspect.js";
 import { resolveGenerationPlan } from "../generation/plan.js";
 import { maybeSummarize } from "../chat/summarizer.js";
@@ -89,6 +94,7 @@ import {
   decideRetrieval,
 } from "../rag/promptComplexity.js";
 import { requestedFiles } from "../chat/filePlan.js";
+import { WORKSPACE_EXCLUSIVE_FLAG } from "../chat/workspaceTurnPolicy.js";
 import {
   detectFileAction,
   detectTerminalIntent,
@@ -478,30 +484,45 @@ async function saveAssistantMessage(
   } = {},
 ): Promise<void> {
   const text = blocks.map((b) => blocksToText([b])).join("");
-  await MessageModel.create({
-    _id: messageId,
-    sessionId,
-    userId,
-    role: "assistant",
-    ...(modes.deepResearch ? { deepResearch: true } : {}),
-    ...(modes.deepThink ? { deepThink: true } : {}),
-    ...((modes as { deepDive?: boolean }).deepDive ? { deepDive: true } : {}),
-    blocks,
-    attachmentIds: [],
-    status,
-    ...(extras.usage !== undefined ? { usage: extras.usage } : {}),
-    ...(extras.sources !== undefined ? { sources: extras.sources } : {}),
-    ...(extras.webSources !== undefined
-      ? { webSources: extras.webSources }
-      : {}),
-    ...(extras.truncated ? { truncated: true } : {}),
-    ...(extras.errorCode ? { errorCode: extras.errorCode } : {}),
-    ...(extras.toolCalls !== undefined
-      ? { llm: { toolCalls: extras.toolCalls } }
-      : {}),
-    tokenEstimate: estimateTokens(text),
-    tokenEstimateVersion: TOKEN_ESTIMATOR_VERSION,
-  });
+  // Phase 2 — upsert (bukan create) supaya checkpoint streaming yang
+  // dibuat `saveStreamingBlocks` pada `block.end` tidak memicu
+  // duplicate key. Field identitas (sessionId/userId/role) hanya
+  // ditulis saat insert lewat `$setOnInsert`; blok dan status selalu
+  // ditimpa dengan hasil final.
+  await MessageModel.updateOne(
+    { _id: messageId },
+    {
+      $set: {
+        ...(modes.deepResearch ? { deepResearch: true } : {}),
+        ...(modes.deepThink ? { deepThink: true } : {}),
+        ...((modes as { deepDive?: boolean }).deepDive
+          ? { deepDive: true }
+          : {}),
+        blocks,
+        attachmentIds: [],
+        status,
+        ...(extras.usage !== undefined ? { usage: extras.usage } : {}),
+        ...(extras.sources !== undefined ? { sources: extras.sources } : {}),
+        ...(extras.webSources !== undefined
+          ? { webSources: extras.webSources }
+          : {}),
+        ...(extras.truncated ? { truncated: true } : {}),
+        ...(extras.errorCode ? { errorCode: extras.errorCode } : {}),
+        ...(extras.toolCalls !== undefined
+          ? { llm: { toolCalls: extras.toolCalls } }
+          : {}),
+        tokenEstimate: estimateTokens(text),
+        tokenEstimateVersion: TOKEN_ESTIMATOR_VERSION,
+      },
+      $setOnInsert: {
+        sessionId,
+        userId,
+        role: "assistant",
+        summarized: false,
+      },
+    },
+    { upsert: true },
+  );
   await SessionModel.updateOne(
     { _id: sessionId },
     { $set: { lastMessageAt: new Date() } },
@@ -1063,12 +1084,45 @@ async function executeTurn(
     );
 
     const plan = resolveGenerationPlan(generation, referenceImageIds);
+    const workspaceIntent = detectWorkspaceIntent(effectiveInstruction);
+    const workspaceToolsEnabled = isWorkspaceToolsEnabled();
+    const workspaceCheckEnabled = isWorkspaceCheckEnabled();
+    const workspaceActive = workspaceIntent && workspaceToolsEnabled;
     const allowedToolNames = listTools()
-      .filter(
-        (tool) =>
-          tool.kind !== "media" || plan.allowedMediaTools.has(tool.name),
-      )
+      .filter((tool) => {
+        if (tool.kind === "media") {
+          return plan.allowedMediaTools.has(tool.name);
+        }
+        if (tool.kind === "workspace") {
+          if (!workspaceIntent || !workspaceToolsEnabled) return false;
+          if (tool.name === "workspace_check" && !workspaceCheckEnabled) {
+            return false;
+          }
+          return true;
+        }
+        if (
+          tool.name === "create_file" &&
+          workspaceIntent &&
+          workspaceToolsEnabled
+        ) {
+          return false;
+        }
+        return true;
+      })
       .map((tool) => tool.name);
+    const toolAllowlist = new Set(
+      workspaceIntent && workspaceToolsEnabled
+        ? [...allowedToolNames, WORKSPACE_EXCLUSIVE_FLAG]
+        : allowedToolNames,
+    );
+    const workspaceAllowlist = new Set(
+      listTools()
+        .filter(
+          (tool) =>
+            tool.kind === "workspace" && allowedToolNames.includes(tool.name),
+        )
+        .map((tool) => tool.name),
+    );
 
     // ── Safety gate ─────────────────────────────────────────────────
     // Phase 3 — feed the classifier a scoped slice of the active branch.
@@ -1272,7 +1326,24 @@ async function executeTurn(
         timeoutMs: env.CLARIFICATION_TIMEOUT_MS,
       });
 
-      const answer = await pending.wait(signal);
+      let answer: string[];
+      try {
+        answer = await pending.wait(signal);
+      } catch (err) {
+        // Phase 6 — emit `clarification.resolved` pada SEMUA jalur keluar
+        // gagal, bukan hanya timeout/aborted yang terklasifikasi. Error
+        // tak terduga (mis. Mongo transient di dalam `wait`) tidak boleh
+        // membuat frontend stuck dengan `pendingClarification` aktif.
+        // Pakai SATU kanal (resolved + reason), bukan event
+        // `clarification.expired` terpisah.
+        sseSend("clarification.resolved", {
+          questionId: pending.questionId,
+          answer: [],
+          reason:
+            err instanceof ClarificationTimeoutError ? "timeout" : "aborted",
+        });
+        throw err;
+      }
 
       sseSend("clarification.resolved", {
         questionId: pending.questionId,
@@ -2299,7 +2370,11 @@ async function executeTurn(
       // (system prompt sudah mengatur "tanya file mana yang dimaksud").
     }
 
-    const fileAction: FileAction | undefined = fileActionBase ?? followUpAction;
+    const fileActionBaseResolved = fileActionBase ?? followUpAction;
+    const fileAction: FileAction | undefined =
+      workspaceActive && fileActionBaseResolved === "create_file"
+        ? undefined
+        : fileActionBaseResolved;
 
     const fileActionOverride:
       | { presentFileIds?: string[]; suggestedName?: string }
@@ -2310,6 +2385,7 @@ async function executeTurn(
         : undefined;
 
     const terminalIntent =
+      !workspaceActive &&
       !explicitMediaMode &&
       !fileAction &&
       allowedToolNames.includes("run_command")
@@ -2367,6 +2443,7 @@ async function executeTurn(
     let cacheKey: string | null = null;
 
     if (
+      !workspaceActive &&
       env.PROMPT_CACHE_ENABLED &&
       !input.deepResearch &&
       !input.deepThink &&
@@ -2511,6 +2588,7 @@ async function executeTurn(
       !input.deepResearch &&
       !input.deepThink &&
       !input.deepDive &&
+      !workspaceActive &&
       // Phase 8A — semantic cache tidak di-key pada project. Saat
       // projectId diset, lewati lookup agar preferensi project tidak
       // diambil dari jawaban lintas-project.
@@ -2636,7 +2714,7 @@ async function executeTurn(
         : env.FALLBACK_ENABLED;
 
     const hasTools =
-      buildToolDefinitions(plan.allowedMediaTools).filter(
+      buildToolDefinitions(toolAllowlist).filter(
         (tool) =>
           !pdfPlacement ||
           ![
@@ -2719,7 +2797,7 @@ async function executeTurn(
             : {}),
           ...(fileActionOverride ? { fileActionOverride } : {}),
           ...(terminalIntent ? { terminalIntent } : {}),
-          tools: buildToolDefinitions(plan.allowedMediaTools).filter(
+          tools: buildToolDefinitions(toolAllowlist).filter(
             (tool) =>
               !pdfPlacement ||
               ![
@@ -2750,6 +2828,9 @@ async function executeTurn(
           },
           signal,
           allowedTools: plan.allowedMediaTools,
+          ...(workspaceIntent
+            ? { allowedWorkspaceTools: workspaceAllowlist }
+            : {}),
           generation: plan,
           resolveMediaAspect: createAspectResolver(
             instruction,
@@ -2862,6 +2943,7 @@ async function executeTurn(
       !session.projectId &&
       finalStatus === "done" &&
       !wasTruncated &&
+      !workspaceActive &&
       result.toolCalls.length === 0 &&
       result.blocks.length > 0 &&
       !pdfPlacement &&
@@ -2983,13 +3065,14 @@ async function executeTurn(
     }
 
     if (researchProgress) {
+      // Fase 5: status riset dipisahkan dari status jawaban. Jawaban
+      // yang selesai ("done") tidak boleh menandai riset "failed"
+      // hanya karena laporan parsial/aborted/unavailable; langkah
+      // yang memang gagal/dilewati sudah membawa statusnya sendiri
+      // lewat setStep(...) selama eksekusi.
       const progressState =
         finalStatus === "done"
-          ? deepResearchReport?.partial ||
-            deepResearchReport?.aborted ||
-            deepResearchReport?.unavailable
-            ? "failed"
-            : "done"
+          ? "done"
           : finalStatus === "aborted"
             ? "cancelled"
             : "failed";

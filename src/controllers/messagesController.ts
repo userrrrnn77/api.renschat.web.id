@@ -28,11 +28,12 @@ import {
 } from "../services/orchestrator/clarificationStore.js";
 import type { Block } from "@services/blocks/schemas.js";
 import {
-  appendResearchProgress,
+  appendTurnEvent,
   runKey,
   executeOwned,
   requestStop,
   readRun,
+  saveStreamingBlocks,
   saveTurnActivity,
 } from "../services/chat/runLifecycle.js";
 import type { TurnActivity } from "../services/chat/turnActivity.js";
@@ -41,6 +42,7 @@ import { withReservedSlot } from "../services/chat/turnSlots.js";
 import { admitTurn } from "../services/chat/turnAdmission.js";
 import { MessageFeedbackModel } from "../models/MessageFeedback.js";
 import { MessageRegenerateEventModel } from "../models/MessageRegenerateEvent.js";
+// Phase 3 — bootstrap workspace dipindah ke dispatch tool workspace.
 
 export function shouldRejectEmptyText(
   text: string,
@@ -106,7 +108,9 @@ interface StreamTurnParams {
  * tanpa harus boot Express+Mongo. Kontrak publik (message.start → error
  * (opsional) → message.end sekali) tidak berubah.
  */
-export async function streamTurn(params: StreamTurnParams): Promise<void> {
+export async function streamTurn(
+  params: StreamTurnParams,
+): Promise<FinalStatus | undefined> {
   const streamTurnStartedAt = performance.now();
   const {
     res,
@@ -147,6 +151,7 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
   res.on("close", onClose);
 
   const assistantId = params.assistantId ?? new Types.ObjectId();
+  sse.setMessageId?.(assistantId.toString());
   const receipt = params.runKey;
   const activityCheckpoint = receipt
     ? createActivityCheckpoint(receipt, {
@@ -155,6 +160,11 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
       })
     : undefined;
   let terminalEventSent = false;
+  // Phase 7b — `writes` dan `liveSeqRef` dipakai bersama oleh `sendEnd`
+  // dan `sseSend` (callback runTurn) agar `id: <seq>` di frame live
+  // konsisten dengan urutan `appendTurnEvent` pada receipt yang sama.
+  let writes: Promise<void> = Promise.resolve();
+  const liveSeqRef = { current: 0 };
   const sendEnd = (
     status: FinalStatus,
     usage: RunTurnResult["usage"] | null,
@@ -164,7 +174,7 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
   ): void => {
     if (terminalEventSent) return;
     terminalEventSent = true;
-    sse.send("message.end", {
+    const payload = {
       messageId: assistantId.toString(),
       status,
       usage: usage ?? null,
@@ -173,7 +183,25 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
       ...(webSources !== undefined && webSources.length > 0
         ? { webSources }
         : {}),
-    });
+    };
+    // Fase 2 — catat message.end ke event log agar replay memuatnya.
+    // Fire-and-forget: SSE live tidak boleh menunggu DB tulis. `readRun`
+    // tetap memberi `state` terminal walau event ini belum persisten saat
+    // klien reconnect (recovery pakai `getTurn`).
+    if (receipt) {
+      liveSeqRef.current += 1;
+      const seq = liveSeqRef.current;
+      writes = writes
+        .then(() =>
+          appendTurnEvent(receipt, String(assistantId), "message.end", payload),
+        )
+        .catch((err) =>
+          logger.warn({ err }, "could not persist message.end event"),
+        );
+      sse.send("message.end", payload, seq);
+    } else {
+      sse.send("message.end", payload);
+    }
   };
 
   try {
@@ -188,8 +216,16 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
     let firstBlockSentAt: number | null = null;
     let firstDeltaSentAt: number | null = null;
     try {
-      let writes: Promise<void> = Promise.resolve();
       let runStatus: FinalStatus | undefined;
+      // Phase 2 — buffer blok publik per `index` supaya setiap
+      // `block.end` bisa dipersist ke `Message` sebagai checkpoint
+      // `status: "streaming"`. Indeks sparse (blok belum selesai) tetap
+      // disimpan sesuai urutan emisi; blok yang belum di-end tidak ikut
+      // ditulis ke DB.
+      const streamingBlocksByIdx = new Map<number, Block>();
+      // Phase 3 — tidak ada bootstrap workspace di sini; chat biasa
+      // (mis. "halo") tidak boleh membuat/memulai operasi workspace.
+
       const execute = async () => {
         try {
           const result = await runTurn({
@@ -227,11 +263,56 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
                     );
                   });
               }
-              if (event === "research.progress" && receipt) {
-                writes = writes.then(() => appendResearchProgress(receipt, String(assistantId), data))
-                  .catch((err) => logger.warn({ err }, "could not persist research progress"));
+              if (event === "block.end" && receipt) {
+                // Phase 2 — checkpoint blok publik per `block.end`.
+                // Snapshot diurutkan berdasarkan `index`, jadi blok
+                // yang sudah di-emit tetap tersimpan walau proses mati
+                // sebelum agent loop selesai. `saveAssistantMessage`
+                // pada akhir turn memakai upsert sehingga menimpa
+                // snapshot ini dengan status final.
+                const be = data as { index?: number; block?: Block };
+                if (typeof be.index === "number" && be.block) {
+                  streamingBlocksByIdx.set(be.index, be.block);
+                  const snapshot = [...streamingBlocksByIdx.entries()]
+                    .sort(([a], [b]) => a - b)
+                    .map(([, block]) => block);
+                  writes = writes
+                    .then(() =>
+                      saveStreamingBlocks(
+                        receipt,
+                        assistantId,
+                        sessionId,
+                        userId,
+                        snapshot,
+                      ),
+                    )
+                    .catch((err) => {
+                      logger.warn(
+                        { err },
+                        "could not persist streaming blocks",
+                      );
+                    });
+                }
               }
-              sse.send(event, data);
+              // Fase 2 — log SEMUA event SSE apa adanya (block.start,
+              // block.delta, block.end, tool.*, status, webSources,
+              // research.progress, sources, thinking.*, activity.upsert,
+              // media.progress, title, error, clarification.*). Di-chain
+              // pada `writes` agar urutan array = urutan emission = `seq`.
+              if (receipt) {
+                liveSeqRef.current += 1;
+                const seq = liveSeqRef.current;
+                writes = writes
+                  .then(() =>
+                    appendTurnEvent(receipt, String(assistantId), event, data),
+                  )
+                  .catch((err) =>
+                    logger.warn({ err, event }, "could not persist turn event"),
+                  );
+                sse.send(event, data, seq);
+              } else {
+                sse.send(event, data);
+              }
             },
             signal: ac.signal,
           });
@@ -265,7 +346,7 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
         : await execute();
       if (!owned) {
         sendEnd("aborted", null);
-        return;
+        return "aborted";
       }
       result = owned;
     } catch (err) {
@@ -273,11 +354,13 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
       if (!clientDisconnected && !ac.signal.aborted) {
         sse.send("error", {
           code: err instanceof AppError ? err.code : "INTERNAL",
-          message: "Jawaban gagal diproses.",
+          message:
+            err instanceof AppError ? err.message : "Jawaban gagal diproses.",
         });
       }
-      sendEnd(ac.signal.aborted ? "aborted" : "error", null);
-      return;
+      const failStatus: FinalStatus = ac.signal.aborted ? "aborted" : "error";
+      sendEnd(failStatus, null);
+      return failStatus;
     }
 
     // Fallback emit: coordinator bisa mengembalikan `blocks` tanpa
@@ -301,7 +384,11 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
     if (result.error && !clientDisconnected && !ac.signal.aborted) {
       sse.send("error", {
         code: result.errorCode ?? "STREAM_ERROR",
-        message: "Jawaban gagal diproses.",
+        // Phase 7 — teruskan pesan spesifik yang sudah dibentuk
+        // coordinator/agentLoop (mis. OUTPUT_TRUNCATED,
+        // MEDIA_TOOL_NOT_EXECUTED). Jangan menelan semuanya menjadi
+        // "Jawaban gagal diproses."
+        message: result.error,
       });
     }
 
@@ -315,9 +402,7 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
         metric: "stream.timeline.v1",
         messageId: assistantId.toString(),
         sessionId: sessionId.toString(),
-        messageStartMs: Math.round(
-          messageStartSentAt - streamTurnStartedAt,
-        ),
+        messageStartMs: Math.round(messageStartSentAt - streamTurnStartedAt),
         ...(result.safety
           ? {
               safetyCompleteMs: Math.round(
@@ -350,15 +435,19 @@ export async function streamTurn(params: StreamTurnParams): Promise<void> {
       result.webSources,
       result.limitReason,
     );
+    return result.status;
   } catch (err) {
     logger.error({ err }, "streamTurn error after SSE start");
     if (!clientDisconnected && !ac.signal.aborted) {
       sse.send("error", {
         code: err instanceof AppError ? err.code : "INTERNAL",
-        message: "Jawaban gagal diproses.",
+        message:
+          err instanceof AppError ? err.message : "Jawaban gagal diproses.",
       });
     }
-    sendEnd(ac.signal.aborted ? "aborted" : "error", null);
+    const outerStatus: FinalStatus = ac.signal.aborted ? "aborted" : "error";
+    sendEnd(outerStatus, null);
+    return outerStatus;
   } finally {
     unregisterStream(ac);
     clearInterval(ping);
@@ -544,6 +633,9 @@ export async function postMessage(req: Request, res: Response): Promise<void> {
       },
     );
 
+    // Phase 3 — workspace dibuat lazily oleh tool workspace saat dispatch
+    // (setelah Send, dengan ownership + TTL tervalidasi), bukan di sini.
+
     await streamTurn({
       res,
       userId,
@@ -576,8 +668,35 @@ function ownedRunKey(req: Request, res: Response) {
   const requestId = z.uuid().parse(req.params.requestId);
   return runKey(getUserId(res), sessionId, requestId);
 }
+
 export async function stopTurn(req: Request, res: Response) {
-  await requestStop(ownedRunKey(req, res));
+  const sessionId = parseSessionId(req.params.id);
+  const requestId = z.uuid().parse(req.params.requestId);
+  const userId = getUserId(res);
+  const key = runKey(userId, sessionId, requestId);
+  await requestStop(key);
+  // Phase 2 — cancel workspace_check job milik turn ini. Mapping lewat
+  // receipt (assistantId == workspace_check.turnId), bukan semua job
+  // sesi. Best-effort: kegagalan tidak menggagalkan 204.
+  try {
+    const { cancelWorkspaceJobsForReceipt } = await import(
+      "../services/workspace/jobs.js"
+    );
+    // `parseSessionId` mengembalikan string; helper lifecycle mengharapkan
+    // Types.ObjectId. Konversi eksplisit — jangan cast `as any` — agar
+    // tipe kontrak (`userId: ObjectId`, `sessionId: ObjectId`,
+    // `requestId: string`) tetap terjaga.
+    await cancelWorkspaceJobsForReceipt({
+      userId,
+      sessionId: new Types.ObjectId(sessionId),
+      requestId: key,
+    });
+  } catch (err) {
+    logger.warn(
+      { err, sessionId: String(sessionId) },
+      "cancelWorkspaceJobsForReceipt failed",
+    );
+  }
   res.status(204).end();
 }
 export async function replayTurn(req: Request, res: Response) {
@@ -599,16 +718,22 @@ export async function replayTurn(req: Request, res: Response) {
         payload?: unknown;
       };
 
-      const type =
-        raw.type === "research.progress" ? "research.progress" : "run.status";
+      // Fase 2 — replay mempertahankan tipe asli (block.delta, block.start,
+      // block.end, tool.start, tool.end, status, clarification.needed,
+      // clarification.resolved, webSources, sources, thinking.delta,
+      // thinking.end, activity.upsert, media.progress, title, error,
+      // message.end). Hanya transisi state internal (tanpa `type`) yang
+      // dipetakan ke `run.status`.
+      const type = raw.type ?? "run.status";
+      const payload = raw.type ? raw.payload : { state: raw.state };
+
       const envelope = {
         runId: run.messageId,
         sessionId: String(req.params.id),
         sequence: raw.seq,
         timestamp: raw.at,
         type,
-        payload:
-          type === "research.progress" ? raw.payload : { state: raw.state },
+        payload,
       };
 
       return `id: ${raw.seq}\nevent: ${type}\ndata: ${JSON.stringify(envelope)}\n\n`;
@@ -617,6 +742,7 @@ export async function replayTurn(req: Request, res: Response) {
   res.setHeader("Cache-Control", "no-store");
   res.type("text/event-stream").end(events.join(""));
 }
+
 export async function getTurn(req: Request, res: Response) {
   res.setHeader("Cache-Control", "no-store");
   res.json(await readRun(ownedRunKey(req, res)));
@@ -626,6 +752,12 @@ export async function regenerateMessage(
   req: Request,
   res: Response,
 ): Promise<void> {
+  // Phase 6 — regenerate belum memakai requestId/admission ticket:
+  // pesan assistant target dihapus sebelum run baru dimulai dan tidak ada
+  // TurnReceipt yang dapat di-replay. Bila koneksi putus di tengah
+  // regenerate, klien harus menekan Regenerate lagi; backend tidak dapat
+  // melanjutkan run tanpa receipt. Jalur postMessage tetap memakai
+  // requestId + executeOwned untuk recovery.
   const sessionId = parseSessionId(req.params.id);
   const messageIdRaw = String(req.params.msgId ?? "");
   if (!Types.ObjectId.isValid(messageIdRaw)) {
@@ -708,19 +840,10 @@ export async function regenerateMessage(
     );
   }
 
-  // Hapus target assistant + semua pesan setelahnya (history tail).
-  await MessageModel.deleteMany({
-    sessionId: session._id,
-    createdAt: { $gte: target.createdAt },
-  });
-
-  await maybeResetSummaryIfTruncated(session._id, session.summaryUpToMessageId);
-
-  await SessionModel.updateOne(
-    { _id: session._id },
-    { $set: { lastMessageAt: new Date() } },
-  );
-
+  // Phase 7b — jangan hapus target assistant + tail SEBELUM turn baru
+  // selesai. Bila regenerate gagal/abort, jawaban lama tetap tampil dan
+  // user bisa menekan Retry dari pesan lama (setelah reload). Hapus
+  // hanya ketika `streamTurn` mengembalikan status "done".
   const text = userMsg.blocks
     .map((b) => (b.type === "text" ? b.markdown : ""))
     .filter(Boolean)
@@ -737,7 +860,7 @@ export async function regenerateMessage(
   const wasDeepDive =
     body.deepDive !== undefined ? body.deepDive : target.deepDive === true;
 
-  await streamTurn({
+  const finalStatus = await streamTurn({
     res,
     userId,
     sessionId: session._id,
@@ -750,6 +873,21 @@ export async function regenerateMessage(
     ...(wasDeepResearch ? { deepResearch: true } : {}),
     ...(wasDeepDive ? { deepDive: true } : {}),
   });
+
+  if (finalStatus === "done") {
+    await MessageModel.deleteMany({
+      sessionId: session._id,
+      createdAt: { $gte: target.createdAt },
+    });
+    await maybeResetSummaryIfTruncated(
+      session._id,
+      session.summaryUpToMessageId,
+    );
+    await SessionModel.updateOne(
+      { _id: session._id },
+      { $set: { lastMessageAt: new Date() } },
+    );
+  }
 }
 
 export async function respondClarification(

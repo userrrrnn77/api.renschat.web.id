@@ -21,9 +21,84 @@ import {
   startJobRecoveryScheduler,
   stopJobRecoveryScheduler,
 } from "./src/services/generation/job.runner.js";
+import {
+  registerStopWorkHook,
+  startWorkspaceReaper,
+} from "./src/services/workspace/lifecycle.js";
+import { registerProjectVerifier } from "./src/services/workspace/saveToProject.js";
+import { ProjectModel } from "./src/models/Project.js";
+import { WorkspaceJobModel } from "./src/models/WorkspaceJob.js";
+import {
+  killWorkspaceContainersForSession,
+  startWorkspaceJobRecovery,
+  waitForSessionJobsStopped,
+} from "./src/services/workspace/jobs.js";
 
 async function bootstrap(): Promise<void> {
   await connectToDatabase();
+
+  // Phase 2 — hook "hentikan pekerjaan terkait" saat workspace ditutup
+  // (close/discard/delete sesi/logout/reaper). Chat TurnReceipt TIDAK
+  // disentuh di sini: reaper workspace yang menutup workspace idle/hard
+  // TTL tidak boleh diam-diam mematikan chat biasa di sesi yang sama.
+  // Chat dihentikan oleh jalur stop-turn (cancelWorkspaceJobsForTurn
+  // dengan turnId yang dipetakan dari receipt), bukan dari hook ini.
+  registerStopWorkHook(async (sessionId) => {
+    try {
+      const now = new Date();
+      await WorkspaceJobModel.updateMany(
+        { sessionId, status: "queued" },
+        {
+          $set: {
+            status: "cancelled",
+            ok: false,
+            cancelledAt: now,
+            finishedAt: now,
+            cancelRequestedAt: now,
+            error: {
+              code: "WORKSPACE_JOB_CANCELLED",
+              message: "Workspace ditutup sebelum job mulai.",
+            },
+          },
+        },
+      );
+      await WorkspaceJobModel.updateMany(
+        { sessionId, status: "running" },
+        { $set: { status: "cancelling", cancelRequestedAt: now } },
+      );
+      // Phase 2 — pastikan writer/container benar-benar berhenti sebelum
+      // `finalizeClose` menghapus folder. `kill` bersifat best-effort
+      // (Docker mungkin tidak ada di node ini); `wait` memastikan job
+      // keluar dari running/cancelling atau timeout. Bound 30 s
+      // menjaga shutdown API tidak menggantung.
+      await killWorkspaceContainersForSession(sessionId);
+      await waitForSessionJobsStopped(sessionId, 30_000);
+    } catch (err) {
+      logger.warn(
+        { err, sessionId: String(sessionId) },
+        "stopWork hook failed",
+      );
+    }
+  });
+
+  // Phase 5 — verifikasi kepemilikan project untuk workspace_save_to_project.
+  // Panggil exists() → boolean; tidak load dokumen penuh.
+  registerProjectVerifier(async (userId, projectId) =>
+    Boolean(await ProjectModel.exists({ _id: projectId, userId })),
+  );
+
+  // Phase 1 — reaper workspace tiap 5 menit (default). Idempoten dan
+  // aman untuk multi-replica API (berbasis heartbeat basi). TIDAK
+  // menyapu workdir aktif saat startup — hanya memproses workspace yang
+  // idle/hard TTL lewat atau yatim. Bila WORKSPACE_ENABLED=false,
+  // `reapOnce` no-op (murah).
+  const workspaceReaper = startWorkspaceReaper();
+
+  // Phase 2 — backstop recovery workspace jobs di proses API. Berjalan
+  // juga ketika WORKER_ENABLED=true agar satu-satunya recovery tidak
+  // hilang saat worker mati. Recovery bersifat idempoten (claim
+  // atomik + fence) dan aman untuk multi-replica API.
+  const workspaceJobRecovery = startWorkspaceJobRecovery();
 
   // §7.6: scheduler in-process (cleanup 15 menit + recovery periodic)
   // hanya berjalan bila ENABLE_IN_PROCESS_SCHEDULER=true. Bila false,
@@ -54,6 +129,8 @@ async function bootstrap(): Promise<void> {
       {
         port: env.PORT,
         env: env.NODE_ENV,
+        safetyEnabled: env.SAFETY_ENABLED,
+        safetyModel: env.MODEL_SAFETY,
         inProcessScheduler: env.ENABLE_IN_PROCESS_SCHEDULER,
         workerEnabled: env.WORKER_ENABLED,
       },
@@ -106,6 +183,12 @@ async function bootstrap(): Promise<void> {
 
     stopCleanup();
     stopJobRecoveryScheduler();
+    workspaceJobRecovery.stop();
+    try {
+      await workspaceReaper.stop();
+    } catch (err) {
+      logger.error({ err }, "workspaceReaper.stop error");
+    }
 
     try {
       await mongoose.disconnect();

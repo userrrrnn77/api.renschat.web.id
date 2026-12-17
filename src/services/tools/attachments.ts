@@ -191,7 +191,11 @@ registerTool({
       );
     }
 
-    const answer = await visionQuery(Buffer.from(bytes), a.question);
+    const answer = await visionQuery(
+      Buffer.from(bytes),
+      a.question,
+      ctx.abortSignal,
+    );
     const trimmed = answer.trim();
     if (!trimmed) {
       return errorResult(

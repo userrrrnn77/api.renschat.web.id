@@ -25,6 +25,11 @@ const OUTCOMES = values("ok", "error", "aborted");
 const ERROR_CODES = values(
   "none",
   "STREAM_ERROR",
+  "MEDIA_TOOL_NOT_EXECUTED",
+  "SAFETY_TIMEOUT",
+  "SAFETY_AMBIGUOUS",
+  "SAFETY_ERROR",
+  "SAFETY_INPUT_TOO_LONG",
   "PROVIDER_ERROR",
   "PROVIDER_REFUSED",
   "RATE_LIMITED",

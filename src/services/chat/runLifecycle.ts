@@ -1,6 +1,8 @@
 // src/services/chat/runLifecycle.ts
 
 import { randomUUID } from "node:crypto";
+import { Types } from "mongoose";
+import type { Block } from "../blocks/schemas.js";
 import { TurnReceiptModel, type RunState } from "../../models/TurnReceipt.js";
 import type { TurnActivity } from "./turnActivity.js";
 import { ACTIVITY_CHECKPOINT_CAP } from "./turnActivityRecovery.js";
@@ -108,11 +110,75 @@ export async function executeOwned<
   }
 }
 
-export async function appendResearchProgress(key: string, assistantId: string, payload: unknown) {
+/**
+ * Fase 2 — simpan event SSE apa adanya ke `events` receipt. Urutan array
+ * = urutan `seq` saat replay (`readRun` memberi `seq = index + 1`).
+ * Tanpa guard state agar `message.end` yang dikirim setelah `executeOwned`
+ * menandai receipt terminal tetap tercatat. Key mencakup requestId, jadi
+ * tidak ada polusi lintas-turn.
+ */
+export async function appendTurnEvent(
+  key: string,
+  assistantId: string,
+  type: string,
+  payload: unknown,
+): Promise<void> {
   await TurnReceiptModel.updateOne(
-    { _id: key, assistantId, state: { $in: ["running", "stopping"] } },
-    { $push: { events: { type: "research.progress", payload, at: new Date() } } },
+    { _id: key, assistantId },
+    { $push: { events: { type, payload, at: new Date() } } },
   );
+}
+
+export async function appendResearchProgress(
+  key: string,
+  assistantId: string,
+  payload: unknown,
+): Promise<void> {
+  await appendTurnEvent(key, assistantId, "research.progress", payload);
+}
+
+/**
+ * Phase 2 — simpan blok ke `Message` per `block.end` dengan
+ * `status: "streaming"` agar crash/interrupt di tengah turn tidak
+ * menghapus blok yang sudah tampil. Upsert dipakai supaya
+ * `saveAssistantMessage` di coordinator (juga upsert) tidak menabrak
+ * duplicate `_id`. Menulis `blocks`/`status` via `$set` dan
+ * `sessionId`/`userId`/`role` via `$setOnInsert`. Idempoten: snapshot
+ * terbaru selalu menang, karena pemanggil (streamTurn) meng-chain
+ * tulisan secara berurutan.
+ */
+export async function saveStreamingBlocks(
+  key: string,
+  assistantId: Types.ObjectId,
+  sessionId: Types.ObjectId,
+  userId: Types.ObjectId,
+  blocks: Block[],
+): Promise<void> {
+  if (blocks.length === 0) return;
+  try {
+    await MessageModel.updateOne(
+      { _id: assistantId },
+      {
+        $set: { blocks, status: "streaming" },
+        $setOnInsert: {
+          sessionId,
+          userId,
+          role: "assistant",
+          attachmentIds: [],
+          summarized: false,
+          tokenEstimate: 0,
+        },
+      },
+      { upsert: true },
+    );
+  } catch (err) {
+    // Jangan pernah menggagalkan stream karena checkpoint gagal tulis.
+    // `saveAssistantMessage` di akhir turn tetap menulis blok final.
+    logger.warn(
+      { err, key, assistantId: String(assistantId) },
+      "could not persist streaming blocks",
+    );
+  }
 }
 
 /**

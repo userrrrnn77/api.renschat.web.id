@@ -67,9 +67,6 @@ export class PublicProgressBudget {
 const SUPPORTED_START =
   /^(?:Mengecek|Memeriksa|Menyusun|Membaca|Menelusuri|Menguji|Menyiapkan|Mencari|Membuka|Meninjau|Menganalisis|Menggabungkan|Menulis|Memperbarui|Menjalankan|Memvalidasi|Mengidentifikasi|Merapikan|Menghitung|Membandingkan|Mengambil|Menunggu|Lanjut|Berikut|Saya|Aku|Kami|Checking|Reading|Reviewing|Searching|Preparing|Writing|Running|Validating|Analyzing|Inspecting|Looking|I will|I'm|Next|Now)\b/i;
 
-const SUCCESS_CLAIM =
-  /\b(selesai|berhasil|sukses|done|success|completed|created|generated|passed|lulus|tersimpan|terpasang|terkirim)\b/i;
-
 const RAW_TOOL_ID = /\b(?:call|tool|fc|msg|file|run)[_-][A-Za-z0-9-]{6,}\b/i;
 
 const UNSAFE =
@@ -77,6 +74,10 @@ const UNSAFE =
 
 const SYSTEM_INSTRUCTION =
   /\b(?:ignore previous|system prompt|developer message|instruksi sistem|jangan ikuti)\b/i;
+
+/** Klaim hasil hanya boleh datang dari tool result, bukan narasi model. */
+const RESULT_CLAIM =
+  /\b(?:lulus|terverifikasi|passed|verified)\b|\b(?:dan|and)\s+(?:berhasil|sukses|succeeded)\b/i;
 
 export function validatePublicProgressText(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -87,7 +88,7 @@ export function validatePublicProgressText(raw: unknown): string | null {
   if (UNSAFE.test(oneLine)) return null;
   if (SYSTEM_INSTRUCTION.test(oneLine)) return null;
   if (RAW_TOOL_ID.test(oneLine)) return null;
-  if (SUCCESS_CLAIM.test(oneLine)) return null;
+  if (RESULT_CLAIM.test(oneLine)) return null;
   if (!SUPPORTED_START.test(oneLine)) return null;
 
   const text = sanitizeFinalText(oneLine).replace(/\s+/g, " ").trim();
@@ -136,8 +137,21 @@ export interface PublicProgressDemuxOptions {
   validate?: (raw: unknown) => string | null;
 }
 
+/**
+ * Phase 3 — panjang suffix `text` yang merupakan prefix parsial dari
+ * `marker`. Dipakai untuk menahan beberapa byte terakhir saat marker
+ * terpotong antar-chunk, tanpa mengasumsikan marker hanya muncul di awal
+ * iterasi.
+ */
+function partialMarkerSuffixLength(text: string, marker: string): number {
+  const max = Math.min(marker.length - 1, text.length);
+  for (let len = max; len > 0; len--) {
+    if (text.endsWith(marker.slice(0, len))) return len;
+  }
+  return 0;
+}
+
 export class PublicProgressDemux {
-  private mode: "prefix" | "passthrough" = "prefix";
   private pending = "";
   private inControl = false;
   private controlBuffer = "";
@@ -153,7 +167,7 @@ export class PublicProgressDemux {
   push(chunk: string): void {
     if (this.closed || !chunk) return;
 
-    if (!this.opts.enabled || this.mode === "passthrough") {
+    if (!this.opts.enabled) {
       this.opts.onAnswerChunk(chunk);
       return;
     }
@@ -185,48 +199,55 @@ export class PublicProgressDemux {
     if (this.pending) {
       const pending = this.pending;
       this.pending = "";
-      this.mode = "passthrough";
       this.opts.onAnswerChunk(pending);
     }
   }
 
+  /**
+   * Phase 3 — pindai `pending` untuk marker `RS_PROGRESS ` di posisi mana
+   * pun, bukan hanya di awal iterasi. Teks sebelum marker dikirim sebagai
+   * answer; marker + JSON record diproses lewat `pushControl`. Bila marker
+   * terpotong di batas chunk, suffix parsial ditahan agar marker yang
+   * terpecah antar-chunk tetap dikenali.
+   */
   private processPrefix(): void {
-    while (this.mode === "prefix" && !this.inControl) {
-      if (!this.pending) return;
+    if (this.inControl) return;
+    if (!this.pending) return;
 
-      const marker = RS_PROGRESS_PREFIX;
+    const marker = RS_PROGRESS_PREFIX;
+    const idx = this.pending.indexOf(marker);
 
-      if (this.pending.length < marker.length) {
-        if (marker.startsWith(this.pending)) return;
-        this.releasePending();
-        return;
+    if (idx !== -1) {
+      const before = this.pending.slice(0, idx);
+      this.pending = this.pending.slice(idx + marker.length);
+      if (before) this.opts.onAnswerChunk(before);
+      this.inControl = true;
+      this.controlBuffer = "";
+      this.controlOverflow = false;
+
+      if (this.pending) {
+        const rest = this.pending;
+        this.pending = "";
+        this.pushControl(rest);
       }
+      return;
+    }
 
-      if (this.pending.startsWith(marker)) {
-        this.pending = this.pending.slice(marker.length);
-        this.inControl = true;
-        this.controlBuffer = "";
-        this.controlOverflow = false;
-
-        if (this.pending) {
-          const rest = this.pending;
-          this.pending = "";
-          this.pushControl(rest);
-        }
-        return;
-      }
-
-      if (marker.startsWith(this.pending)) return;
-
+    const holdLen = partialMarkerSuffixLength(this.pending, marker);
+    if (holdLen === 0) {
       this.releasePending();
       return;
     }
+
+    const cut = this.pending.length - holdLen;
+    const out = this.pending.slice(0, cut);
+    this.pending = this.pending.slice(cut);
+    if (out) this.opts.onAnswerChunk(out);
   }
 
   private releasePending(): void {
     const out = this.pending;
     this.pending = "";
-    this.mode = "passthrough";
     if (out) this.opts.onAnswerChunk(out);
   }
 

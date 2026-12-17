@@ -57,6 +57,7 @@ import {
   AttachmentToolBudget,
   isAttachmentEvidenceTool,
 } from "./attachmentToolBudget.js";
+import { isWorkspaceCallBlockedAfterStop } from "./workspaceTurnPolicy.js";
 
 export interface AgentCallbacks {
   onToolStart: (callId: string, name: string) => void;
@@ -94,6 +95,7 @@ export interface AgentInput {
   signal: AbortSignal;
   /** Allowlist tool media untuk turn ini (tool non-media selalu boleh, §8.5). */
   allowedTools: ReadonlySet<string>;
+  allowedWorkspaceTools?: ReadonlySet<string>;
   /** Phase 1: tool media yang wajib dipanggil pada iterasi pertama. */
   requiredMediaTool?: "generate_image";
   /** Plan generation turn ini; diteruskan ke ToolContext. */
@@ -417,11 +419,13 @@ async function executeWithRepair(
         ...(parsed as Record<string, unknown>),
         present: true,
       };
+      const nameKey = tool.name === "generate_pdf" ? "filename" : "name";
+      const name = merged[nameKey];
       if (
         fileActionOverride?.suggestedName &&
-        (typeof merged.name !== "string" || merged.name.length === 0)
+        (typeof name !== "string" || !name.trim())
       ) {
-        merged.name = fileActionOverride.suggestedName;
+        merged[nameKey] = fileActionOverride.suggestedName;
       }
       return await tool.run(merged, ctx);
     }
@@ -480,7 +484,9 @@ async function executeWithRepair(
     if (err instanceof ZodError) {
       return errorResult(
         "INVALID_ARGS",
-        "Parameter tidak sesuai dengan format tindakan.",
+        tool.name === "generate_pdf"
+          ? "Isi filename, title dan sections. Setiap bagian perlu paragraphs, bullets, atau table. Semua sel tabel harus berupa teks."
+          : "Parameter tidak sesuai dengan format tindakan.",
       );
     }
     // Errors after dispatch may follow a successful external side effect.
@@ -566,7 +572,13 @@ async function executeAgentLoop(
         innerCallbacks.onToolStart(callId, name);
       },
       onToolEnd: (callId, ok, summary, errorCode) => {
-        activity.endTool(callId, ok ? "done" : "failed");
+        // Phase 5 — a pending workspace_check closes the *tool step* as
+        // `done` (the tool returned). The check outcome is carried by
+        // `jobStatus`/`jobId` on the step and later reconciled via the
+        // job output endpoint. Do not mislabel a pending job as failed.
+        const closeState: "done" | "failed" =
+          ok || errorCode === "WORKSPACE_CHECK_PENDING" ? "done" : "failed";
+        activity.endTool(callId, closeState);
         innerCallbacks.onToolEnd(callId, ok, summary, errorCode);
       },
     },
@@ -590,6 +602,9 @@ async function executeAgentLoop(
   let truncated = false;
   let endTurnByChoices = false;
   let natural = false;
+  // Phase 3 — penutupan workspace eksplisit (bukan endTurnByChoices).
+  let workspaceStop: NonNullable<ToolResult["workspaceStop"]> | null = null;
+  let wroteWorkspaceFile = false;
   let hadSuccessfulTool = false;
   let forcedSynthesis = false;
   let limitReason: LimitReason | undefined;
@@ -732,9 +747,9 @@ async function executeAgentLoop(
       ? input.fileAction
       : isCombinedFileIntent
         ? undefined
-        : input.fileAction ??
+        : (input.fileAction ??
           (terminalFirstStep ? "run_command" : undefined) ??
-          (forceMediaTool ? input.requiredMediaTool : undefined);
+          (forceMediaTool ? input.requiredMediaTool : undefined));
     if (input.signal.aborted) {
       aborted = true;
       break;
@@ -860,8 +875,7 @@ async function executeAgentLoop(
     const toolCallAcc = new Map<number, PartialToolCall>();
     const thinking = createThinkingForwarder(input.sseSend, {
       enabled: env.SHOW_REASONING,
-      onStart: () =>
-        activity.startThinking(emitter.blocks.length),
+      onStart: () => activity.startThinking(emitter.blocks.length),
       onEnd: (id, state) => activity.endThinking(id, state),
     });
 
@@ -984,7 +998,11 @@ async function executeAgentLoop(
       else {
         logger.error(
           {
-            err,
+            // Jangan log body respons provider.
+            err:
+              err instanceof UpstreamError
+                ? { name: err.name, status: err.status }
+                : err,
             sessionId: input.sessionId.toString(),
             iteration: iter,
           },
@@ -1347,7 +1365,16 @@ async function executeAgentLoop(
       let toolResult: ToolResult;
 
       try {
-        if (attachmentBudgetResult !== undefined) {
+        if (
+          workspaceStop !== null &&
+          tool?.kind === "workspace" &&
+          isWorkspaceCallBlockedAfterStop(call.name, workspaceStop.reason)
+        ) {
+          toolResult = errorResult(
+            "WORKSPACE_TURN_CLOSED",
+            "Operasi workspace dihentikan pada turn ini; call ini tidak dijalankan.",
+          );
+        } else if (attachmentBudgetResult !== undefined) {
           toolResult = attachmentBudgetResult;
         } else if (
           hasFilePlan &&
@@ -1430,6 +1457,8 @@ async function executeAgentLoop(
                   iteration: iter,
                   generation: input.generation,
                   askClarification: input.askClarification,
+                  updateActivity: (patch) =>
+                    activity.patchStep(`tool:${call.id}`, patch),
                 },
                 input.fileAction,
                 input.resolveMediaAspect,
@@ -1455,6 +1484,13 @@ async function executeAgentLoop(
           aborted = true;
           break;
         }
+        // Phase 7 — pastikan `onToolEnd` dipanggil SEBELUM error tak
+        // terduga diteruskan ke atas. Tanpa ini, `tool.end` SSE tidak
+        // pernah dipancarkan untuk tool yang sedang berjalan; SSE
+        // `tools.flush()` di coordinator hanya mencatat metrik, bukan
+        // memancarkan event. Summary netral; jangan bocorkan
+        // stack/pesan internal provider ke user.
+        input.callbacks.onToolEnd(call.id, false, "Operasi gagal");
         throw err;
       }
 
@@ -1465,6 +1501,17 @@ async function executeAgentLoop(
       }
 
       if (toolResult.ok) hadSuccessfulTool = true;
+      if (
+        toolResult.ok &&
+        ["workspace_write", "workspace_patch", "workspace_import"].includes(
+          call.name,
+        )
+      ) {
+        wroteWorkspaceFile = true;
+      }
+      if (toolResult.workspaceStop && workspaceStop === null) {
+        workspaceStop = toolResult.workspaceStop;
+      }
 
       if (
         tool?.name === "inspect_image" &&
@@ -1485,10 +1532,7 @@ async function executeAgentLoop(
             const parsed = JSON.parse(toolResult.content) as {
               message?: unknown;
             };
-            if (
-              typeof parsed.message === "string" &&
-              parsed.message.trim()
-            ) {
+            if (typeof parsed.message === "string" && parsed.message.trim()) {
               return parsed.message;
             }
           } catch {
@@ -1634,6 +1678,22 @@ async function executeAgentLoop(
     }
 
     if (aborted) break;
+
+    // Phase 3 — pending/infra/limit: tool step sudah ditutup tepat sekali
+    // per call; tidak ada iterasi/enqueue lagi. Ringkasan deterministik
+    // (tanpa sintesis model yang bisa menggantung).
+    if (workspaceStop !== null) {
+      const unpublished =
+        wroteWorkspaceFile && !emitter.blocks.some((b) => b.type === "file");
+      emitter.emitAtomic({
+        type: "text",
+        markdown: unpublished
+          ? `${workspaceStop.summary}\n\nFile sudah ditulis di workspace, tetapi belum dipublikasikan sehingga belum bisa diunduh.`
+          : workspaceStop.summary,
+      });
+      natural = true;
+      break;
+    }
 
     // Phase 1 — progres batch untuk ambang pengulangan. Batch dengan
     // proposal lampiran tanpa bukti baru menaikkan streak; batch dengan

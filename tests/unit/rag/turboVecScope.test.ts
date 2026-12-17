@@ -60,6 +60,7 @@ function chainLean<T>(rows: T[]) {
   } as never;
 }
 
+const originalStore = env.RAG_VECTOR_STORE;
 const originalEnv = {
   TURBOVEC_MODE: process.env.TURBOVEC_MODE,
   TURBOVEC_SOCKET_PATH: process.env.TURBOVEC_SOCKET_PATH,
@@ -67,6 +68,8 @@ const originalEnv = {
 };
 
 beforeEach(() => {
+  // The shadow latency fixture uses Mongo queries as its primary store.
+  env.RAG_VECTOR_STORE = "mongo";
   process.env.TURBOVEC_MODE = "shadow";
   process.env.TURBOVEC_SOCKET_PATH = "/fake/turbovec.sock";
   process.env.TURBOVEC_SHADOW_TIMEOUT_MS = "200";
@@ -75,6 +78,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  env.RAG_VECTOR_STORE = originalStore;
   const restore = (key: keyof typeof originalEnv) => {
     if (originalEnv[key] === undefined) delete process.env[key];
     else process.env[key] = originalEnv[key];

@@ -22,23 +22,23 @@ const DEMONSTRATIVE =
   /^(?:tadi|itu|ini|tersebut|sebelumnya|kemarin|barusan|sini|sana|yang|td|tdi)\b/iu;
 
 const NON_IMAGE_OBJECT =
-  /^(?:bikin|buat|bikinin|buatin|hasilkan|generate|create)\s+(?:kode|code|file|pdf|dokumen|document|script|program|fungsi|function|aplikasi|app|website|web|puisi|poem|cerita|story|esai|essay|artikel|article|ringkasan|summary|laporan|report|list|daftar|tabel|table|spreadsheet|slide|presentasi|presentation)\b/iu;
+  /^(?:bikin|buat|bikinin|buatin|hasilkan|generate|create|make|draw|render|design)\s+(?:(?:me|us)\s+)?(?:(?:an?|the|my|some)\s+)?(?:kode|code|file|pdf|dokumen|document|script|program|fungsi|function|aplikasi|app|website|web|puisi|poem|cerita|story|esai|essay|artikel|article|ringkasan|summary|laporan|report|list|daftar|tabel|table|chart|graph|grafik|spreadsheet|slide|presentasi|presentation)\b/iu;
 
 export function isNewImageRequestPrompt(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
+  const lower = trimmed.toLowerCase().replace(FILLER_PREFIX, "");
 
   // 1. Pertanyaan kemampuan — bukan permintaan.
   if (
-    /^(?:(?:apa(?:kah)?|emang)\s+)?(?:(?:lu|lo|kamu|renschat|you|kau)\s+)?bisa(?:\s+(?:nggak|gak|ga|tidak))?(?:\s+(?:bikin|buat|generate|draw|create|make))?(?:\s+(?:gambar|foto|image|picture|ilustrasi|drawing|photo))?(?:\s+(?:nggak|gak|ga))?\s*\?*$/iu.test(
+    /^(?:(?:apa(?:kah)?|emang)\s+)?(?:(?:lu|lo|kamu|renschat|you|kau)\s+)?bisa(?:\s+(?:nggak|gak|ga|tidak))?(?:\s+(?:bikin|buat|bikinin|buatin|generate|draw|create|make))?(?:\s+(?:gambar|foto|image|picture|ilustrasi|drawing|photo))?(?:\s+(?:nggak|gak|ga))?\s*\?*$/iu.test(
       lower,
     )
   ) {
     return false;
   }
   if (
-    /^(?:can|could|are|do|will)\s+(?:you|u)\s+(?:actually\s+|really\s+)?(?:draw|create|generate|make|paint|produce|design)\s*(?:(?:an?|some|any)\s+)?(?:(?:images?|pictures?|photos?|drawings?|illustrations?|art|artwork|visuals?)\s*)?\?*$/iu.test(
+    /^(?:can|could|would|are|do|will)\s+(?:you|u)\s+(?:actually\s+|really\s+)?(?:draw|create|generate|make|paint|produce|design)\s*(?:(?:an?|some|any)\s+)?(?:(?:images?|pictures?|photos?|drawings?|illustrations?|art|artwork|visuals?)\s*)?\?*$/iu.test(
       lower,
     )
   ) {
@@ -79,7 +79,12 @@ export function isNewImageRequestPrompt(text: string): boolean {
   }
 
   // 5. Pola permintaan membuat gambar baru.
-  const stripped = lower.replace(FILLER_PREFIX, "");
+  const stripped = lower.replace(
+    /^(?:(?:(?:lu|lo|kamu|renschat|kau)\s+)?bisa(?:\s+(?:nggak|gak|ga|tidak))?|(?:can|could|would|will)\s+(?:you|u)(?:\s+please)?)\s+/iu,
+    "",
+  );
+  // Objek utama menentukan aksi, meski sumbernya sebuah gambar.
+  if (NON_IMAGE_OBJECT.test(stripped)) return false;
 
   // 5a. Bahasa Inggris: "draw a cat", "generate an image of ...".
   if (
@@ -122,7 +127,6 @@ export function isNewImageRequestPrompt(text: string): boolean {
     )
   ) {
     if (IMAGE_NOUN.test(stripped)) return true;
-    if (NON_IMAGE_OBJECT.test(stripped)) return false;
   }
 
   return false;

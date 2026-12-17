@@ -1,12 +1,14 @@
 // src/services/llm/errorClassify.ts
 
 import { UpstreamError } from "./nvidiaClient.js";
+import { ProviderStreamEndedError, ProviderTimeoutError } from "./providerErrors.js";
 
 export type PublicErrorCode =
   | "PROVIDER_ERROR"
   | "PROVIDER_REFUSED"
   | "STREAM_ERROR"
   | "JOB_TIMEOUT"
+  | "PROVIDER_TIMEOUT"
   | "RATE_LIMITED"
   | "NETWORK_ERROR"
   | "UNKNOWN_ERROR";
@@ -50,6 +52,23 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     return {
       code: "PROVIDER_ERROR",
       message: "Terjadi kesalahan pada penyedia AI. Coba lagi.",
+    };
+  }
+
+  // Phase 4 — timeout provider bertipe; berbeda dari JOB_TIMEOUT generik
+  // (deadline agent/job) dan dari kegagalan test runner.
+  if (err instanceof ProviderTimeoutError) {
+    return {
+      code: "PROVIDER_TIMEOUT",
+      message:
+        "Penyedia AI tidak merespons tepat waktu. Coba lagi beberapa saat lagi.",
+    };
+  }
+  if (err instanceof ProviderStreamEndedError) {
+    return {
+      code: "PROVIDER_ERROR",
+      message:
+        "Koneksi ke penyedia AI berakhir sebelum jawaban selesai. Coba lagi.",
     };
   }
 

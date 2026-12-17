@@ -215,7 +215,11 @@ export async function runIngestBody(
       if (ex.digest) doc.digest = ex.digest;
       if (summaryLine) doc.summaryLine = summaryLine;
 
-      const newTexts = text ? chunkText(text) : [];
+      // Fase 4 — teruskan name+mime agar chunker bisa memilih mode
+      // code-aware dan mengawali tiap chunk dengan path file.
+      const newTexts = text
+        ? chunkText(text, { name: doc.name, mime: doc.mime })
+        : [];
       const recon = await reconcileChunks({
         fileId: doc._id,
         ...(doc.projectId

@@ -5,6 +5,7 @@ import { listTools, listToolNames } from "./registry.js";
 import type { ToolDefinition } from "../llm/nvidiaClient.js";
 import { env } from "@config/env.js";
 import { FILE_ICONS } from "../blocks/fileAppearance.js";
+import { WORKSPACE_EXCLUSIVE_FLAG } from "../chat/workspaceTurnPolicy.js";
 
 // Side-effect: register tools
 import "./ui.js";
@@ -17,6 +18,8 @@ import "./terminal.js";
 import "./generateImage.js";
 import "./generateVideoCosmos.js";
 import "./generateVideoPython.js";
+import "./workspace.js";
+import "./workspacePublish.js";
 import { registerWebScrapeTool } from "./webScrape.js";
 
 // Tool web scrape didaftarkan secara kondisional
@@ -92,9 +95,19 @@ export function buildToolDefinitions(
   allowed?: ReadonlySet<string>,
 ): ToolDefinition[] {
   return listTools()
-    .filter(
-      (t) => allowed === undefined || t.kind !== "media" || allowed.has(t.name),
-    )
+    .filter((t) => {
+      if (allowed === undefined) return true;
+      // Phase 3 — turn workspace: jangan tawarkan create_file (tidak ada
+      // fallback diam-diam ke FileDoc dengan klaim "ada di runner").
+      if (t.name === "create_file" && allowed.has(WORKSPACE_EXCLUSIVE_FLAG)) {
+        return false;
+      }
+      if (t.kind === "media") return allowed.has(t.name);
+      // Phase 4 — workspace tools hanya ikut bila dimasukkan coordinator
+      // (flag aktif + intent user terdeteksi).
+      if (t.kind === "workspace") return allowed.has(t.name);
+      return true;
+    })
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((t) => ({
       type: "function",

@@ -12,6 +12,10 @@ import {
   stopGenerationWorker,
 } from "./generationWorker.js";
 import { startSummaryWorker, stopSummaryWorker } from "./summaryWorker.js";
+import {
+  startWorkspaceJobWorker,
+  stopWorkspaceJobWorker,
+} from "../workspace/jobs.js";
 
 export async function startWorker(): Promise<void> {
   try {
@@ -23,6 +27,7 @@ export async function startWorker(): Promise<void> {
   startEmbedWorker();
   startGenerationWorker();
   startSummaryWorker();
+  startWorkspaceJobWorker();
   startJobRecoveryScheduler();
   logger.info("worker: all loops started");
 }
@@ -34,6 +39,7 @@ export async function stopWorker(): Promise<void> {
     stopEmbedWorker(),
     stopGenerationWorker(),
     stopSummaryWorker(),
+    stopWorkspaceJobWorker(),
   ]);
   stopJobRecoveryScheduler();
   logger.info("worker: stopped");

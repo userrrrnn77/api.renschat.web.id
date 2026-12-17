@@ -2,7 +2,9 @@
 
 import sharp from "sharp";
 import { chat } from "../llm/nvidiaClient.js";
+import { mapReasoning } from "../llm/reasoningMap.js";
 import { env } from "../../config/env.js";
+import { logger } from "../../config/logger.js";
 
 export interface ImageDigest {
   summary: string;
@@ -49,23 +51,7 @@ function tolerantParse(raw: string): { parsed: unknown; raw: string } {
 }
 
 export async function digestImage(buf: Buffer): Promise<ImageDigest> {
-  const { dataUrl } = await normalize(buf);
-  const res = await chat({
-    model: env.MODEL_VISION,
-    messages: [
-      {
-        role: "user",
-        content: [
-          { type: "text", text: DIGEST_PROMPT },
-          { type: "image_url", image_url: { url: dataUrl } },
-        ],
-      },
-    ],
-    max_tokens: 1500,
-    temperature: 0.2,
-  });
-
-  const raw = res.choices[0]?.message.content ?? "";
+  const raw = await visionQuery(buf, DIGEST_PROMPT);
   const { parsed } = tolerantParse(raw);
 
   if (parsed && typeof parsed === "object") {
@@ -82,21 +68,39 @@ export async function digestImage(buf: Buffer): Promise<ImageDigest> {
 export async function visionQuery(
   buf: Buffer,
   question: string,
+  signal?: AbortSignal,
 ): Promise<string> {
   const { dataUrl } = await normalize(buf);
-  const res = await chat({
-    model: env.MODEL_VISION,
-    messages: [
-      {
-        role: "user",
-        content: [
-          { type: "text", text: question },
-          { type: "image_url", image_url: { url: dataUrl } },
-        ],
-      },
-    ],
-    max_tokens: 1500,
-    temperature: 0.2,
-  });
-  return (res.choices[0]?.message.content ?? "").trim();
+  const model = env.MODEL_VISION;
+  // Sisakan anggaran token untuk jawaban atau OCR pada Nano Omni.
+  const extra = model === "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+    ? mapReasoning("nvidia", model, "off")
+    : undefined;
+  const res = await chat(
+    {
+      model,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: question },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ],
+      max_tokens: 1500,
+      temperature: 0.2,
+      extra,
+    },
+    signal,
+  );
+  const choice = res.choices[0];
+  const answer = (choice?.message.content ?? "").trim();
+  if (!answer) {
+    logger.warn(
+      { model, finishReason: choice?.finish_reason ?? null },
+      "vision returned empty content",
+    );
+  }
+  return answer;
 }

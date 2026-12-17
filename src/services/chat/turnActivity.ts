@@ -73,6 +73,23 @@
 export type ActivityKind = "thinking" | "tool" | "drafting";
 export type ActivityState = "running" | "done" | "failed" | "stopped";
 
+/**
+ * Phase 5 — job status advertised on `workspace_check` steps. `pending`
+ * is a presentation hint (SSE turn ended, job still in flight) — it is
+ * not a real `WorkspaceJobStatus` value. FE reconciles via
+ * `GET /api/jobs/workspace/:id/output` and then patches to a terminal
+ * status.
+ */
+export type ActivityJobStatus =
+  | "queued"
+  | "running"
+  | "cancelling"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "expired"
+  | "pending";
+
 export interface TurnActivity {
   id: string;
   order: number;
@@ -87,10 +104,38 @@ export interface TurnActivity {
    * "Dikerjakan selama …" bila `totalDurationMs` tersedia.
    */
   publicText?: string;
-  /** Phase 2 — naik setiap `publicText` diganti; untuk dedupe/replay. */
+  /** Phase 2/5 — naik setiap field berubah; untuk dedupe/replay. */
   revision?: number;
   /** Phase 2 — total durasi turn; hanya diisi pada snapshot terminal. */
   totalDurationMs?: number;
+
+  // ── Phase 5 — step detail for FE (optional, additive) ────────────────
+  /** Safe subject: validated relative path, profile, or safe file name. */
+  subject?: string;
+  /** Command or verb, e.g. "write", "bun test", "tsc --noEmit". */
+  command?: string;
+  /** Runner exit code (workspace_check only; null for pure file ops). */
+  exitCode?: number | null;
+  /** Bounded, sanitized log (head/tail). Never raw args, secrets, paths. */
+  output?: string;
+  /** Job id (workspace_check only). */
+  jobId?: string;
+  /** Job status (workspace_check only); see `ActivityJobStatus`. */
+  jobStatus?: ActivityJobStatus;
+}
+
+/**
+ * Phase 5 — patch applied to an existing step. All fields are optional;
+ * only provided fields are updated. `state` is intentionally NOT included
+ * here — terminal transitions still flow through `endTool`.
+ */
+export interface ActivityStepPatch {
+  subject?: string;
+  command?: string;
+  exitCode?: number | null;
+  output?: string;
+  jobId?: string;
+  jobStatus?: ActivityJobStatus;
 }
 
 export const ACTIVITY_KINDS: readonly ActivityKind[] = [
@@ -235,6 +280,47 @@ export class TurnActivityAccumulator {
   }
 
   /**
+   * Phase 5 — patch a step's detail fields (subject/command/exitCode/
+   * output/jobId/jobStatus) without ever changing `state` or
+   * `beforeIndex`. Bumps `revision` monotonically and re-emits via the
+   * configured sender. Safe to call after terminal close: it can only
+   * fill late detail (e.g. post-turn reconciliation) — it will not
+   * revive a stopped/done/failed step.
+   */
+  patchStep(id: string, patch: ActivityStepPatch): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    let changed = false;
+    if (patch.subject !== undefined && patch.subject !== entry.subject) {
+      entry.subject = patch.subject;
+      changed = true;
+    }
+    if (patch.command !== undefined && patch.command !== entry.command) {
+      entry.command = patch.command;
+      changed = true;
+    }
+    if (patch.exitCode !== undefined && patch.exitCode !== entry.exitCode) {
+      entry.exitCode = patch.exitCode;
+      changed = true;
+    }
+    if (patch.output !== undefined && patch.output !== entry.output) {
+      entry.output = patch.output;
+      changed = true;
+    }
+    if (patch.jobId !== undefined && patch.jobId !== entry.jobId) {
+      entry.jobId = patch.jobId;
+      changed = true;
+    }
+    if (patch.jobStatus !== undefined && patch.jobStatus !== entry.jobStatus) {
+      entry.jobStatus = patch.jobStatus;
+      changed = true;
+    }
+    if (!changed) return;
+    entry.revision = (entry.revision ?? 0) + 1;
+    this.emit(entry);
+  }
+
+  /**
    * Tutup semua entri yang masih running sesuai hasil sebenarnya.
    * Dipanggil sebelum snapshot untuk persistensi normal / stop / error /
    * partial. Entri yang sudah terminal tidak disentuh (idempoten).
@@ -368,6 +454,11 @@ export class TurnActivityAccumulator {
     if (isTerminal(entry.state)) return; // idempoten
     entry.state = state;
     entry.durationMs = Math.max(0, this.now() - running.startedAt);
+    // Phase 5 — monotonic revision so late SSE consumers can dedupe
+    // patches from terminal transitions. Only bump when the step was
+    // already patched (revision set by `patchStep`); pure tool calls
+    // keep `revision` undefined for backward compatibility.
+    if (entry.revision !== undefined) entry.revision += 1;
     this.emit(entry);
   }
 
